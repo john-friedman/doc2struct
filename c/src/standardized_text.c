@@ -1,4 +1,5 @@
 #include "doc2struct.h"
+#include "scan.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -22,6 +23,17 @@ static int append_line(Document *d, Vec *v, Line line) {
         return 0;
     *p = line;
     return 1;
+}
+/* Transform in source order, reusing rows already read. Clone the output only
+ * when an expansion would overwrite a row that the pass has not read yet. */
+static int write_line(Document *d, Vec *out, const Line *source, size_t read, Line line) {
+    if (out->p == source && out->n > read && out->n < out->cap) {
+        void *copy = ds_alloc_uninit(&d->arena, out->cap * sizeof(Line));
+        if (!copy) return 0;
+        memcpy(copy, out->p, out->n * sizeof(Line));
+        out->p = copy;
+    }
+    return append_line(d, out, line);
 }
 typedef struct {
     Run *run;
@@ -387,7 +399,7 @@ static int group(Document *d, Vec *lines) {
 static Str line_text(Document *, Item *, size_t);
 static Str display_text(Document *d, Line *line) {
     TextView *view = line->text_view;
-    if (view && view->items == line->items && view->nitems == line->nitems)
+    if (view && view->items == line->items && view->nitems == line->nitems && view->display.p)
         return view->display;
     return line_text(d, line->items, line->nitems);
 }
@@ -400,16 +412,89 @@ static Str clean_lower(Document *d, Item *item, Str *cached) {
     }
 }
 static double font_stats(Document *, Vec *, int *);
-static int header_candidate(const Rules *, Line *);
-static int header_match(Document *, const Rules *, Line *, Str);
+static int header_candidate(Document *, const Rules *, Line *);
+static HeaderMatch header_match(Document *, const Rules *, Line *, Str);
 static Str rule_text(Document *, Line *);
+static TextView *text_view(Document *d, Line *line) {
+    TextView *view = line->text_view;
+    if (!view || view->items != line->items || view->nitems != line->nitems) {
+        view = ds_alloc(&d->arena, sizeof(*view));
+        if (!view) return NULL;
+        view->items = line->items;
+        view->nitems = line->nitems;
+        line->text_view = view;
+    }
+    return view;
+}
+static Str line_start(const Line *line) {
+    size_t i;
+    for (i = 0; i < line->nitems; i++) {
+        Str text;
+        if (image(line->items + i)) continue;
+        text = ds_strip(line->items[i].run.text, 0);
+        if (!text.n) continue;
+        return text;
+    }
+    return (Str){0};
+}
+static int start_candidate(const RegexIndex *index, size_t count, Str text) {
+    unsigned char first;
+    if (!text.n) return count != 0;
+    first = (unsigned char)text.p[0];
+    if (first >= 128) return count != 0;
+    if (first >= 'A' && first <= 'Z') first |= 32;
+    return index->ascii[first].count != 0;
+}
+static int text_candidate(Document *d, const RegexIndex *index, size_t count, Str raw) {
+    char prefix[32];
+    size_t i, n = 0;
+    int space = 0;
+    RegexCandidates candidates;
+    raw = ds_strip(raw, 0);
+    if (!start_candidate(index, count, raw)) return 0;
+    if (raw.n < 128) return 1;
+    /* Normalize only a bounded ASCII prefix. Its casing is independent of
+     * later Unicode text. Incomplete/unknown matches use the full line. */
+    for (i = 0; i < sizeof(prefix); i++) {
+        unsigned char c = (unsigned char)raw.p[i];
+        if (c >= 128) break;
+        if (ds_ascii_space(c)) { space = n != 0; continue; }
+        if (space) prefix[n++] = ' ';
+        prefix[n++] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : (char)c;
+        space = 0;
+    }
+    if (!n) return 1;
+    candidates = ds_regex_candidates(index, (Str){prefix,n}, count);
+    for (i = 0; i < candidates.count; i++) {
+        size_t k = candidates.indices ? candidates.indices[i] : i;
+        if (ds_prefix_possible(d, index->regexes[k], (Str){prefix,n})) return 1;
+    }
+    return 0;
+}
+static int line_candidate(Document *d, const RegexIndex *index, size_t count, Line *line) {
+    TextView *view = line->text_view;
+    Str raw = line_start(line);
+    if (view && view->items == line->items && view->nitems == line->nitems &&
+        (view->rejected[0] == index || view->rejected[1] == index)) return 0;
+    if (!start_candidate(index, count, raw)) return 0;
+    if (text_candidate(d, index, count, raw)) return 1;
+    /* Only long lines use partial matching; cheap byte rejects need no cache. */
+    if (raw.n < 128) return 0;
+    view = text_view(d, line);
+    if (view) {
+        if (!view->rejected[0]) view->rejected[0] = index;
+        else if (!view->rejected[1]) view->rejected[1] = index;
+    }
+    return 0;
+}
 static int semantic_heading(const Run *run) {
     return run->tag.n == 2 && run->tag.p[0] == 'h' &&
            run->tag.p[1] >= '1' && run->tag.p[1] <= '6';
 }
 static int clean(Document *d, const Rules *r, Vec *lines) {
     Map counts = {0}, labels = {0};
-    Vec out = {0};
+    Vec out = *lines;
+    out.n = 0;
     Line *all = lines->p;
     Str *lower = NULL;
     size_t **item_counts = NULL;
@@ -478,14 +563,14 @@ static int clean(Document *d, const Rules *r, Vec *lines) {
         int previous = -1, page_label = 0, whole_line = 0, preserve_repeat = 0;
         if (line.matrix.nr || line.listitem) {
             linked_region = 0;
-            if (!append_line(d, &out, line))
+            if (!write_line(d, &out, all, i, line))
                 return 0;
             continue;
         }
         /* A configured navigation marker starts a run of fully linked rows.
          * The first ordinary content row ends it; text is always retained. */
-        if (r->nlinked_regions) {
-            Str text = rule_text(d, &line);
+        if (r->nlinked_regions && (linked_region ||
+            line_candidate(d, &r->linked_region_index, r->nlinked_regions, &line))) {
             int linked = line.nitems != 0, content = 0, marker = 0;
             for (j = 0; j < line.nitems; j++) {
                 if (image(line.items + j)) linked = 0;
@@ -494,8 +579,14 @@ static int clean(Document *d, const Rules *r, Vec *lines) {
                     if (!line.items[j].run.href.n) linked = 0;
                 }
             }
-            for (j = 0; !marker && j < r->nlinked_regions; j++)
-                marker = ds_match(d, r->linked_regions[j], text, 0);
+            if (line_candidate(d, &r->linked_region_index, r->nlinked_regions, &line)) {
+                Str text = rule_text(d, &line);
+                RegexCandidates candidates = ds_regex_candidates(&r->linked_region_index, text, r->nlinked_regions);
+                for (j = 0; !marker && j < candidates.count; j++) {
+                    size_t index = candidates.indices ? candidates.indices[j] : j;
+                    marker = ds_match(d, r->linked_regions[index], text, 0);
+                }
+            }
             if (marker) linked_region = whole_line = 1;
             else if (content && linked_region) {
                 if (linked) whole_line = 1;
@@ -505,23 +596,44 @@ static int clean(Document *d, const Rules *r, Vec *lines) {
         /* Repetition policy needs the first real structural heading intact.
          * Its later continuations are classified within the active section,
          * rather than removing every occurrence by document-wide frequency. */
-        if (preserve_headers && header_candidate(r, &line)) {
-            int matched = header_match(d, r, &line, rule_text(d, &line));
-            preserve_repeat = matched >= 0 && r->headers[matched].repeat_redundant;
+        if (preserve_headers && r->repeat_threshold && header_candidate(d, r, &line)) {
+            int repeated = 0;
+            for (j = 0; !repeated && j < line.nitems; j++) {
+                size_t *count = item_counts[offsets[i] + j];
+                repeated = count && (r->repeat_threshold < 0 || *count >= (size_t)r->repeat_threshold);
+            }
+            if (repeated) {
+                HeaderMatch match = header_match(d, r, &line, rule_text(d, &line));
+                preserve_repeat = match.index >= 0 && r->headers[match.index].repeat_redundant;
+            }
         }
         /* A fully matched decoration can span several formatting runs. Prefix
          * matches remain piece-local so neighboring prose is never discarded. */
-        if (line.nitems > 1) {
-            Str text = ds_rule_text(&d->arena, display_text(d, &line));
-            int linked = 1, has_image = 0;
+        if (line.nitems > 1 && !whole_line &&
+            line_candidate(d, &r->remove_index, r->nremove, &line)) {
+            Str start = line_start(&line);
+            unsigned char first = start.n ? (unsigned char)start.p[0] : 128;
+            int linked = 1, has_image = 0, possible = 0;
+            if (first >= 'A' && first <= 'Z') first |= 32;
+            RegexCandidates candidates = first < 128 ? r->remove_index.ascii[first] : (RegexCandidates){NULL, r->nremove};
             for (j = 0; j < line.nitems; j++) {
                 if (image(line.items + j)) has_image = 1;
                 if (!line.items[j].run.href.n && !empty(line.items + j)) linked = 0;
             }
-            for (k = 0; !has_image && !whole_line && k < r->nremove; k++)
-                if ((!r->remove[k].needs_href || linked) &&
-                    ds_match(d, r->remove[k].rx, text, 0) && ds_group(d, text, 0).n == text.n)
-                    whole_line = 1;
+            for (k = 0; !has_image && !possible && k < candidates.count; k++) {
+                size_t index = candidates.indices ? candidates.indices[k] : k;
+                possible = !r->remove[index].needs_href || linked;
+            }
+            if (possible) {
+                Str text = rule_text(d, &line);
+                candidates = ds_regex_candidates(&r->remove_index, text, r->nremove);
+                for (k = 0; !whole_line && k < candidates.count; k++) {
+                    size_t index = candidates.indices ? candidates.indices[k] : k;
+                    if ((!r->remove[index].needs_href || linked) &&
+                        ds_match(d, r->remove[index].rx, text, 0) && ds_group(d, text, 0).n == text.n)
+                        whole_line = 1;
+                }
+            }
         }
         if (r->page_label && line.nitems && !image(line.items) &&
             !semantic_heading(&line.items[0].run)) {
@@ -546,10 +658,13 @@ static int clean(Document *d, const Rules *r, Vec *lines) {
                     (r->repeat_threshold < 0 || *count >= (size_t)r->repeat_threshold));
                 /* Empty href attributes also occur on real section anchors;
                  * they are not evidence of a navigation target. */
-                for (k = 0; !redundant && k < r->nremove; k++)
-                    if ((!r->remove[k].needs_href || it.run.href.n) &&
-                        ds_match(d, r->remove[k].rx, text, 0))
+                RegexCandidates candidates = ds_regex_candidates(&r->remove_index, text, r->nremove);
+                for (k = 0; !redundant && k < candidates.count; k++) {
+                    size_t index = candidates.indices ? candidates.indices[k] : k;
+                    if ((!r->remove[index].needs_href || it.run.href.n) &&
+                        ds_match(d, r->remove[index].rx, text, 0))
                         redundant = 1;
+                }
             }
             /* Preserve both sides of a mixed line, in source order. A matched
              * piece must not discard its neighbors or promote them to headings. */
@@ -558,7 +673,7 @@ static int clean(Document *d, const Rules *r, Vec *lines) {
                 part.items += start;
                 part.nitems = j - start;
                 part.redundant = previous;
-                if (!append_line(d, &out, part))
+                if (!write_line(d, &out, all, i, part))
                     return 0;
                 start = j;
             }
@@ -568,7 +683,7 @@ static int clean(Document *d, const Rules *r, Vec *lines) {
             line.items += start;
             line.nitems -= start;
             line.redundant = previous;
-            if (!append_line(d, &out, line))
+            if (!write_line(d, &out, all, i, line))
                 return 0;
         }
     }
@@ -634,92 +749,72 @@ static int phone_line(Document *d, Line *line) {
     Str first = line->nitems ? ds_strip(line->items[0].run.text, 0) : (Str){0};
     return first.n && first.p[0] == '(' && ds_phone(display_text(d, line));
 }
-/* Reuse the regex compiler's conservative mandatory-first-atom guard before
- * allocating normalized copies of ordinary body paragraphs. */
-static int header_candidate(const Rules *r, Line *line) {
-    size_t i, j;
-    Str first = {0};
-    unsigned char c;
-    for (i = 0; i < line->nitems; i++) {
-        if (image(line->items + i))
-            continue;
-        first = ds_strip(line->items[i].run.text, 0);
-        if (first.n)
-            break;
-    }
-    if (!first.n)
-        return 0;
-    c = (unsigned char)first.p[0];
-    if (c >= 128)
-        return r->nheaders != 0;
-    /* Header rules always receive lowercased logical text. */
-    if (c >= 'A' && c <= 'Z')
-        c |= 32;
-    for (j = 0; j < r->nheaders; j++) {
-        Regex *rx = r->headers[j].rx;
-        if (rx->first_digit && (c < '0' || c > '9'))
-            continue;
-        if (rx->first_ascii) {
-            unsigned char expected = (unsigned char)(rx->first_ascii - 1);
-            if (rx->caseless) {
-                if (expected >= 'A' && expected <= 'Z')
-                    expected |= 32;
-                if (c >= 'A' && c <= 'Z')
-                    c |= 32;
-            }
-            if (c != expected)
-                continue;
-        }
-        return 1;
-    }
-    return 0;
+/* Consult compiled candidates before normalizing ordinary body paragraphs. */
+static int header_candidate(Document *d, const Rules *r, Line *line) {
+    return line_start(line).n && line_candidate(d, &r->header_index, r->nheaders, line);
 }
 /* Rules see the complete logical line, with HTML whitespace normalized.
  * Display text retains its original whitespace and capitalization. */
 static Str rule_text(Document *d, Line *line) {
-    TextView *view = line->text_view;
-    /* Cleanup and heading splitting create slices of the original items.
-     * Share immutable views only while the complete slice still matches. */
-    if (!view || view->items != line->items || view->nitems != line->nitems) {
-        view = ds_alloc(&d->arena, sizeof(*view));
-        if (!view) return (Str){0};
-        view->items = line->items;
-        view->nitems = line->nitems;
-        view->display = line_text(d, line->items, line->nitems);
-        line->text_view = view;
-    }
+    TextView *view = text_view(d, line);
+    if (!view) return (Str){0};
+    if (!view->display.p) view->display = line_text(d, line->items, line->nitems);
     if (!view->rule.p) view->rule = ds_rule_text(&d->arena, view->display);
     return view->rule;
 }
-static int header_match(Document *d, const Rules *r, Line *line, Str text) {
-    size_t j;
+static Str header_title(Document *d, const Header *h, Str text) {
+    unsigned g;
+    size_t size = h->name.n, offset;
+    char *title;
+    if (!h->rx->groups) return h->name;
+    for (g = 1; g <= h->rx->groups; g++) {
+        size_t n = ds_group(d, text, g).n;
+        if (n >= SIZE_MAX - size) {
+            snprintf(d->arena.error, sizeof(d->arena.error), "text too large");
+            return (Str){0};
+        }
+        size += n;
+    }
+    title = ds_alloc_uninit(&d->arena, size + 1);
+    if (!title) return (Str){0};
+    if (h->name.n) memcpy(title, h->name.p, h->name.n);
+    offset = h->name.n;
+    for (g = 1; g <= h->rx->groups; g++) {
+        Str value = ds_group(d, text, g);
+        if (value.n) memcpy(title + offset, value.p, value.n);
+        offset += value.n;
+    }
+    title[size] = 0;
+    return (Str){title, size};
+}
+static HeaderMatch header_match(Document *d, const Rules *r, Line *line, Str text) {
+    size_t i;
     unsigned flags = line->nitems ? attrs(line->items) : 0;
-    for (j = 0; j < r->nheaders; j++) {
+    TextView *view = line->text_view;
+    RegexCandidates candidates;
+    HeaderMatch result = {-1};
+    if (view && (view->items != line->items || view->nitems != line->nitems ||
+                 view->rule.p != text.p || view->rule.n != text.n)) view = NULL;
+    if (view && view->header_rules == r && view->header_flags == flags)
+        return view->header;
+    candidates = ds_regex_candidates(&r->header_index, text, r->nheaders);
+    for (i = 0; i < candidates.count; i++) {
+        size_t j = candidates.indices ? candidates.indices[i] : i;
         Header *h = r->headers + j;
         /* Explicit requirements override the shared any-style policy; an
          * explicit empty array permits unstyled structural headings. */
         int styled = h->has_requires ? (h->requires & flags) == h->requires :
                      (!r->header_styles || (r->header_styles & flags));
-        if (styled && ds_match(d, h->rx, text, 0))
-            return (int)j;
-    }
-    return -1;
-}
-static Str header_title(Document *d, const Header *h, Str text) {
-    Vec groups = {0};
-    unsigned g;
-    Str *part = ds_push(&d->arena, &groups, sizeof(Str));
-    if (!part) return (Str){0};
-    *part = h->name;
-    for (g = 1; g <= h->rx->groups; g++) {
-        Str value = ds_group(d, text, g);
-        if (value.p) {
-            part = ds_push(&d->arena, &groups, sizeof(Str));
-            if (!part) return (Str){0};
-            *part = value;
+        if (styled && ds_match(d, h->rx, text, 0)) {
+            result.index = (int)j;
+            result.matched = ds_group(d, text, 0);
+            result.title = header_title(d, h, text);
+            break;
         }
     }
-    return ds_join(&d->arena, groups.p, groups.n, ds_str(""));
+    /* Later stages reuse the result without restoring shared regex captures. */
+    if (view) { view->header_rules = r; view->header_flags = flags; view->header = result; }
+    return result;
 }
 static int item_label(Str text) {
     size_t i = 4, count = 0;
@@ -760,7 +855,7 @@ static int heading_size(const Rules *r, const Line *line) {
 }
 static int protected_wrap_heading(Document *d,const Rules *r,Line *line) {
     if(!r->protect_wrapped_headings || !line->nitems || line->layout_text)return 0;
-    if(header_candidate(r,line) && header_match(d,r,line,rule_text(d,line))>=0)return 1;
+    if(header_candidate(d, r,line) && header_match(d,r,line,rule_text(d,line)).index>=0)return 1;
     return r->infer_headings && heading_size(r,line) &&
         (attrs(line->items)&r->heading_styles) && !phone_line(d,line);
 }
@@ -776,7 +871,7 @@ static int wrapped_lines(Document *d,const Rules *r,Vec *lines) {
                 Line *next=all+j,*previous=all+j-1;Str tail;
                 if(next->matrix.nr||next->listitem||!next->nitems||image(next->items)||
                    !next->items[0].run.soft_break||previous->matrix.nr||!previous->nitems)break;
-                if(header_candidate(r,next)&&header_match(d,r,next,rule_text(d,next))>=0)break;
+                if(header_candidate(d, r,next)&&header_match(d,r,next,rule_text(d,next)).index>=0)break;
                 if(protected_wrap_heading(d,r,next))break;
                 tail=ds_strip(previous->items[previous->nitems-1].run.text,1);
                 if(!tail.n||strchr(".!?;:",tail.p[tail.n-1]))break;
@@ -808,7 +903,7 @@ static int compare_offset(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 /* Slice source items rather than replacing a line by its normalized string. */
-static int heading_slice(Document *d, Vec *out, Line line, size_t start, size_t end) {
+static int heading_slice(Document *d, Vec *out, const Line *source, size_t read, Line line, size_t start, size_t end) {
     Vec items = {0};
     size_t i, offset = 0;
     int fake = line.nitems && line.items[0].fake_table;
@@ -839,10 +934,11 @@ static int heading_slice(Document *d, Vec *out, Line line, size_t start, size_t 
     line.items = items.p;
     line.nitems = items.n;
     line.text_view = NULL;
-    return !items.n || append_line(d, out, line);
+    return !items.n || write_line(d, out, source, read, line);
 }
 static int split_headings(Document *d, const Rules *r, Vec *lines) {
-    Vec out = {0};
+    Vec out = *lines;
+    out.n = 0;
     Line *all = lines->p;
     size_t i, j;
     if (!r->nheading_split_before) return 1;
@@ -854,18 +950,23 @@ static int split_headings(Document *d, const Rules *r, Vec *lines) {
                        !line.listitem && line.nitems;
         for (j = 0; eligible && j < line.nitems; j++)
             if (image(line.items + j)) eligible = 0;
-        if (!eligible) {
-            if (!append_line(d, &out, line)) return 0;
+        if (!eligible || !line_candidate(d, &r->heading_split_index, r->nheading_split_before, &line)) {
+            if (!write_line(d, &out, all, i, line)) return 0;
             continue;
         }
         text = rule_text(d, &line);
         /* Only scan inside rows whose beginning is a configured heading.
          * Ordinary prose and cross-references need no global regex searches. */
         eligible = 0;
-        for (j = 0; !eligible && j < r->nheading_split_before; j++)
-            eligible = ds_match(d, r->heading_split_before[j], text, 0);
+        {
+            RegexCandidates candidates = ds_regex_candidates(&r->heading_split_index, text, r->nheading_split_before);
+            for (j = 0; !eligible && j < candidates.count; j++) {
+                size_t index = candidates.indices ? candidates.indices[j] : j;
+                eligible = ds_match(d, r->heading_split_before[index], text, 0);
+            }
+        }
         if (!eligible) {
-            if (!append_line(d, &out, line)) return 0;
+            if (!write_line(d, &out, all, i, line)) return 0;
             continue;
         }
         for (j = 0; j < r->nheading_split_before; j++) {
@@ -888,18 +989,19 @@ static int split_headings(Document *d, const Rules *r, Vec *lines) {
             for (j = 1; j < cuts.n; j++) {
                 size_t end = ds_rule_offset(display, ((size_t *)cuts.p)[j]);
                 if (end <= start || end >= display.n) continue;
-                if (!heading_slice(d, &out, line, start, end)) return 0;
+                if (!heading_slice(d, &out, all, i, line, start, end)) return 0;
                 start = end;
             }
-            if (!heading_slice(d, &out, line, start, display.n)) return 0;
-        } else if (!append_line(d, &out, line)) return 0;
+            if (!heading_slice(d, &out, all, i, line, start, display.n)) return 0;
+        } else if (!write_line(d, &out, all, i, line)) return 0;
     }
     *lines = out;
     return !d->arena.error[0];
 }
 
 static int split(Document *d, const Rules *r, Vec *lines) {
-    Vec out = {0};
+    Vec out = *lines;
+    out.n = 0;
     Line *all = lines->p;
     int dominant = 0;
     double common = r->heading_use_font_size ? font_stats(d, lines, &dominant) : 0;
@@ -907,16 +1009,16 @@ static int split(Document *d, const Rules *r, Vec *lines) {
     for (i = 0; i < lines->n; i++) {
         Line line = all[i];
         if (line.redundant) {
-            if (!append_line(d, &out, line))
+            if (!write_line(d, &out, all, i, line))
                 return 0;
             continue;
         }
-        if (!line.layout_text && line.nitems && !image(line.items) && header_candidate(r, &line) &&
-            header_match(d, r, &line, rule_text(d, &line)) >= 0) {
+        if (!line.layout_text && line.nitems && !image(line.items) && header_candidate(d, r, &line) &&
+            header_match(d, r, &line, rule_text(d, &line)).index >= 0) {
             /* Precise explicit section rules take precedence over inferred
              * enumeration. Lists still precede heuristic heading prediction. */
             line.listitem = 0;
-            if (!append_line(d, &out, line))
+            if (!write_line(d, &out, all, i, line))
                 return 0;
             continue;
         }
@@ -926,12 +1028,12 @@ static int split(Document *d, const Rules *r, Vec *lines) {
              (dominant && line.items[0].run.has_font && line.items[0].run.font > common * 1.2))) {
             Line first = line;
             first.nitems = 1;
-            if (!append_line(d, &out, first))
+            if (!write_line(d, &out, all, i, first))
                 return 0;
             line.items++;
             line.nitems--;
         }
-        if (!append_line(d, &out, line))
+        if (!write_line(d, &out, all, i, line))
             return 0;
     }
     *lines = out;
@@ -996,17 +1098,16 @@ static int classify(Document *d, const Rules *r, Vec *lines) {
         }
         if (first && !image(first)) {
             int big = dominant && first->run.has_font && first->run.font > 1.2 * common;
-            int matched;
+            HeaderMatch match = {-1};
             Str text;
             ln->attrs = attrs(first);
-            matched = -1;
-            if (!ln->layout_text && header_candidate(r, ln)) {
+            if (!ln->layout_text && header_candidate(d, r, ln)) {
                 text = rule_text(d, ln);
-                matched = header_match(d, r, ln, text);
+                match = header_match(d, r, ln, text);
             }
-            if (matched >= 0) {
-                Header *h = r->headers + matched;
-                ln->title = header_title(d, h, text);
+            if (match.index >= 0) {
+                Header *h = r->headers + match.index;
+                ln->title = match.title;
                 ln->repeat_redundant = h->repeat_redundant;
                 ln->level = h->level;
                 ln->klass = h->name;
@@ -1203,11 +1304,12 @@ static int layout_tables(Document *d, const Rules *r, Vec *lines) {
                 if (!row_numbers && text.n > 240 && row.nitems > 1) {
                     Line marker = row;
                     Str marker_text, suffix;
+                    HeaderMatch match = {-1};
                     marker.nitems = 1;
                     marker_text = rule_text(d, &marker);
-                    if (header_candidate(r, &marker) &&
-                        header_match(d, r, &marker, marker_text) >= 0) {
-                        Str matched = ds_group(d, marker_text, 0);
+                    if (header_candidate(d, r, &marker) &&
+                        (match = header_match(d, r, &marker, marker_text)).index >= 0) {
+                        Str matched = match.matched;
                         suffix = ds_strip((Str){marker_text.p + matched.n,
                                                 marker_text.n - matched.n}, 0);
                         if (!suffix.n || ds_is(suffix, ".") || ds_is(suffix, ":")) {
@@ -1224,8 +1326,8 @@ static int layout_tables(Document *d, const Rules *r, Vec *lines) {
                         }
                     }
                 }
-                if (!row_numbers && text.n <= 240 && header_candidate(r, &row) &&
-                    header_match(d, r, &row, text) >= 0) {
+                if (!row_numbers && text.n <= 240 && header_candidate(d, r, &row) &&
+                    header_match(d, r, &row, text).index >= 0) {
                     headers++;
                     row.layout_text = 0;
                 } else if (text.n >= 200)
@@ -1359,26 +1461,33 @@ enum { MERGE_TEXT, MERGE_TITLES };
 /* An inferred title has already passed the document's heading policy. An
  * optional full-caption recognition pass supplies its configured identity
  * while preserving the nesting that inference established. */
-static int recognize_titles(Document *d, const Rules *rules) {
-    Row *rows = d->rows.p;
-    size_t i, j;
-    if (!rules->recognize_inferred_headings) return 1;
-    for (i = 0; i < d->rows.n; i++) {
-        Row *row = rows + i;
-        Str text;
-        if (!ds_is(row->type, "title") || row->title.n ||
-            !ds_is(row->klass, "predicted header")) continue;
-        text = ds_rule_text(&d->arena, row->text);
-        for (j = 0; j < rules->nheaders; j++) {
-            const Header *h = rules->headers + j;
-            if (ds_match(d, h->rx, text, 0) && ds_group(d, text, 0).n == text.n) {
-                row->klass = h->name;
-                row->title = header_title(d, h, text);
-                break;
-            }
+static int recognize_title(Document *d, const Rules *rules, Row *row) {
+    size_t j;
+    Str text;
+    RegexCandidates candidates;
+    if (!rules->recognize_inferred_headings || !ds_is(row->type, "title") ||
+        row->title.n || !ds_is(row->klass, "predicted header")) return 1;
+    if (!text_candidate(d, &rules->header_index, rules->nheaders, row->text)) return 1;
+    text = ds_rule_text(&d->arena, row->text);
+    candidates = ds_regex_candidates(&rules->header_index, text, rules->nheaders);
+    for (j = 0; j < candidates.count; j++) {
+        size_t index = candidates.indices ? candidates.indices[j] : j;
+        const Header *h = rules->headers + index;
+        if (ds_match(d, h->rx, text, 0) && ds_group(d, text, 0).n == text.n) {
+            row->klass = h->name;
+            row->title = header_title(d, h, text);
+            break;
         }
     }
     return !d->arena.error[0];
+}
+static int recognize_titles(Document *d, const Rules *rules) {
+    Row *rows = d->rows.p;
+    size_t i;
+    if (!rules->recognize_inferred_headings) return 1;
+    for (i = 0; i < d->rows.n; i++)
+        if (!recognize_title(d, rules, rows + i)) return 0;
+    return 1;
 }
 /* Titles use their first source run's formatting, as heading detection does.
  * Merge them before table-title inheritance; compact prose after annotations.
@@ -1421,17 +1530,19 @@ static int merge_rows(Document *d, const Rules *rules, int kind) {
                  * identity without changing the nesting already built for it. */
                 if (title && !block.title.n) {
                     Line line = {0};
-                    int matched;
+                    HeaderMatch match;
                     Str text;
                     line.items = block.items;
                     line.nitems = block.nitems;
                     text = ds_rule_text(&d->arena, block.text);
-                    matched = header_match(d, rules, &line, text);
-                    if (matched >= 0) {
-                        block.klass = rules->headers[matched].name;
-                        block.title = header_title(d, rules->headers + matched, text);
+                    match = header_match(d, rules, &line, text);
+                    if (match.index >= 0) {
+                        block.klass = rules->headers[match.index].name;
+                        block.title = match.title;
                     }
                 }
+                /* Only merged titles can need recognition a second time. */
+                if (title && !recognize_title(d, rules, &block)) return 0;
             }
         }
         block.id = out;
@@ -1594,5 +1705,5 @@ int ds_standardize(Document *d, const Rules *r) {
            classify(d, r, &lines) && build(d, &lines) && ds_list_continuations(d, r) && ds_list_blocks(d) &&
            recognize_titles(d, r) &&
            (!r->merge_adjacent_headings || merge_rows(d, r, MERGE_TITLES)) &&
-           recognize_titles(d, r) && ds_tables(d, r) && (!r->merge_adjacent_text || merge_rows(d, r, MERGE_TEXT)) && text_runs(d, r);
+           ds_tables(d, r) && (!r->merge_adjacent_text || merge_rows(d, r, MERGE_TEXT)) && text_runs(d, r);
 }

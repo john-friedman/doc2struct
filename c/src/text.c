@@ -336,16 +336,38 @@ static Str unicode_rule_text(Arena *a, Str source) {
     if (!source.p) return source;
     buffer = ds_alloc_uninit(a, source.n + 1);
     if (!buffer) return (Str){0};
-    for (i = 0; i < source.n; i += k) {
-        uint32_t c = ds_utf8(source.p + i, source.n - i, &k);
-        if (ds_space(c) || c == 0x200b) {
-            space = used != 0;
-            continue;
+    for (i = 0; i < source.n;) {
+        if ((unsigned char)source.p[i] < 128) {
+            size_t run = ds_nonascii(source.p + i, source.n - i), q;
+            Str part = ds_strip((Str){source.p + i, run}, 0);
+            if (!part.n) space = used != 0;
+            else if (run >= 16 && (rule_facts(part) & TEXT_NORMAL_SPACE)) {
+                if (part.p != source.p + i) space = used != 0;
+                if (space) buffer[used++] = ' ';
+                memcpy(buffer + used, part.p, part.n);
+                used += part.n;
+                space = part.p + part.n != source.p + i + run;
+            } else {
+                for (q = 0; q < run; q++) {
+                    unsigned char c = (unsigned char)source.p[i + q];
+                    if (ds_ascii_space(c)) { space = used != 0; continue; }
+                    if (space) buffer[used++] = ' ';
+                    buffer[used++] = (char)c;
+                    space = 0;
+                }
+            }
+            i += run;
+        } else {
+            uint32_t c = ds_utf8(source.p + i, source.n - i, &k);
+            if (ds_space(c) || c == 0x200b) space = used != 0;
+            else {
+                if (space) buffer[used++] = ' ';
+                memcpy(buffer + used, source.p + i, k);
+                used += k;
+                space = 0;
+            }
+            i += k;
         }
-        if (space) buffer[used++] = ' ';
-        memcpy(buffer + used, source.p + i, k);
-        used += k;
-        space = 0;
     }
     buffer[used] = 0;
     return (Str){buffer, used};

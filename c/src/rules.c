@@ -97,58 +97,84 @@ Regex *ds_regex(Rules *r, Str pattern, int caseless) {
         return NULL;
     }
     pcre2_pattern_info(rx->code, PCRE2_INFO_CAPTURECOUNT, &rx->groups);
-    /* A conservative reject-only guard for an anchored mandatory first atom.
-     * Unsupported constructs always use PCRE2; successful matches still use
-     * PCRE2 so captures, Unicode behavior, and error handling stay unchanged. */
-    rx->caseless = caseless != 0;
-    if (pattern.n > 1 && pattern.p[0] == '^') {
-        size_t pos, atom_end = 2;
-        unsigned char first = (unsigned char)pattern.p[1];
-        int supported = 1;
-        for (pos = 1; pos < pattern.n; pos++) {
-            if (pattern.p[pos] == '|') {
-                supported = 0;
-                break;
+    /* Use the compiler's start information, including nested alternatives.
+     * Only reject impossible ASCII inputs; PCRE2 still performs every match
+     * and supplies captures. Unknown and non-ASCII starts use the full path. */
+    {
+        uint32_t type = 0, first = 0;
+        const uint8_t *bitmap = NULL;
+        memset(rx->first, 255, sizeof(rx->first));
+        pcre2_pattern_info(rx->code, PCRE2_INFO_MINLENGTH, &rx->minimum_length);
+        pcre2_pattern_info(rx->code, PCRE2_INFO_FIRSTCODETYPE, &type);
+        pcre2_pattern_info(rx->code, PCRE2_INFO_FIRSTBITMAP, &bitmap);
+        if (!rx->minimum_length) {
+            /* A nullable pattern can match before an unrelated first byte. */
+        } else if (type == 1) {
+            pcre2_pattern_info(rx->code, PCRE2_INFO_FIRSTCODEUNIT, &first);
+            if (first < 128) {
+                memset(rx->first, 0, sizeof(rx->first));
+                rx->first[first / 8] |= (unsigned char)(1u << (first % 8));
+                /* Local case options are not exposed by FIRSTCODEUNIT.
+                 * Keeping both ASCII cases is a safe over-approximation. */
+                if ((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+                    first ^= 32;
+                    rx->first[first / 8] |= (unsigned char)(1u << (first % 8));
+                }
             }
-            if (pos + 2 < pattern.n && pattern.p[pos] == '(' && pattern.p[pos + 1] == '?' &&
-                !strchr("=!<:#>P", pattern.p[pos + 2])) {
-                supported = 0;
-                break;
-            }
-        }
-        if (first == '\\' && pattern.n > 2 && pattern.p[2] == 'd') {
-            atom_end = 3;
-            if (supported && (atom_end == pattern.n || !strchr("?*{", pattern.p[atom_end])))
-                rx->first_digit = 1;
-        } else if (supported && ((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
-                                 (first >= '0' && first <= '9') || first == '_' || first == '-')) {
-            if (atom_end == pattern.n || !strchr("?*{", pattern.p[atom_end]))
-                rx->first_ascii = (unsigned)first + 1;
-        }
+        } else if (bitmap) memcpy(rx->first, bitmap, sizeof(rx->first));
     }
     rx->next = r->regexes;
     r->regexes = rx;
     return rx;
 }
-static int match_at(Document *d, Regex *rx, Str text, int search, size_t offset) {
+int ds_regex_index(Rules *r, RegexIndex *index, const void *items,
+                   size_t count, size_t stride, size_t offset) {
+    size_t first, i, total = 0, used = 0, *indices;
+    if (count > SIZE_MAX / sizeof(*index->regexes)) goto large;
+    if (count) {
+        index->regexes = ds_alloc_uninit(&r->arena, count * sizeof(*index->regexes));
+        if (!index->regexes) return 0;
+        for (i = 0; i < count; i++)
+            index->regexes[i] = *(Regex *const *)((const char *)items + i * stride + offset);
+    }
+    for (first = 0; first < 128; first++) {
+        for (i = 0; i < count; i++) {
+            Regex *rx = index->regexes[i];
+            if (rx->first[first / 8] & (1u << (first % 8))) index->ascii[first].count++;
+        }
+        if (index->ascii[first].count > SIZE_MAX - total) goto large;
+        total += index->ascii[first].count;
+    }
+    if (!total) return 1;
+    if (total > SIZE_MAX / sizeof(*indices)) goto large;
+    indices = ds_alloc_uninit(&r->arena, total * sizeof(*indices));
+    if (!indices) return 0;
+    for (first = 0; first < 128; first++) {
+        index->ascii[first].indices = indices + used;
+        for (i = 0; i < count; i++) {
+            Regex *rx = index->regexes[i];
+            if (rx->first[first / 8] & (1u << (first % 8))) indices[used++] = i;
+        }
+    }
+    return 1;
+large:
+    snprintf(r->arena.error, sizeof(r->arena.error), "regex index too large");
+    return 0;
+}
+RegexCandidates ds_regex_candidates(const RegexIndex *index, Str text, size_t count) {
+    unsigned char first = text.n ? (unsigned char)text.p[0] : 128;
+    return first < 128 ? index->ascii[first] : (RegexCandidates){NULL, count};
+}
+enum { MATCH_ANCHORED, MATCH_SEARCH, MATCH_PREFIX };
+static int match_at(Document *d, Regex *rx, Str text, int mode, size_t offset) {
     int rc;
     size_t need;
     if (!rx)
         return 0;
-    if (!search && (rx->first_ascii || rx->first_digit)) {
-        unsigned char first;
-        if (!text.n)
-            return 0;
-        first = (unsigned char)text.p[0];
-        if (first < 128) {
-            if (rx->first_digit && (first < '0' || first > '9'))
-                return 0;
-            if (rx->first_ascii) {
-                unsigned expected = rx->first_ascii - 1;
-                if (rx->caseless ? ((first | 32u) != (expected | 32u)) : first != expected)
-                    return 0;
-            }
-        }
+    if (mode == MATCH_ANCHORED) {
+        unsigned char first = text.n ? (unsigned char)text.p[0] : 128;
+        if (text.n < rx->minimum_length) return 0;
+        if (first < 128 && !(rx->first[first / 8] & (1u << (first % 8)))) return 0;
     }
     need = (size_t)rx->groups + 1;
     if (need > d->match_pairs) {
@@ -163,7 +189,11 @@ static int match_at(Document *d, Regex *rx, Str text, int search, size_t offset)
         d->match_pairs = need;
     }
     rc = pcre2_match(rx->code, (PCRE2_SPTR)(text.p ? text.p : ""), text.n, offset,
-                     PCRE2_NO_UTF_CHECK | (search ? 0 : PCRE2_ANCHORED), d->match, NULL);
+                     PCRE2_NO_UTF_CHECK | (mode == MATCH_SEARCH ? 0 : PCRE2_ANCHORED) |
+                     (mode == MATCH_PREFIX ? PCRE2_PARTIAL_HARD : 0), d->match, NULL);
+    /* A prefix can only reject a pattern after a definite mismatch. Partial,
+     * complete, and unsupported/error results keep the ordinary full path. */
+    if (mode == MATCH_PREFIX) return rc != PCRE2_ERROR_NOMATCH;
     if (rc >= 0)
         return 1;
     if (rc != PCRE2_ERROR_NOMATCH) {
@@ -174,10 +204,13 @@ static int match_at(Document *d, Regex *rx, Str text, int search, size_t offset)
     return 0;
 }
 int ds_match(Document *d, Regex *rx, Str text, int search) {
-    return match_at(d, rx, text, search, 0);
+    return match_at(d, rx, text, search ? MATCH_SEARCH : MATCH_ANCHORED, 0);
+}
+int ds_prefix_possible(Document *d, Regex *rx, Str text) {
+    return match_at(d, rx, text, MATCH_PREFIX, 0);
 }
 int ds_search(Document *d, Regex *rx, Str text, size_t offset) {
-    return match_at(d, rx, text, 1, offset);
+    return match_at(d, rx, text, MATCH_SEARCH, offset);
 }
 Str ds_group(Document *d, Str text, unsigned group) {
     PCRE2_SIZE *o = pcre2_get_ovector_pointer(d->match);

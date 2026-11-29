@@ -398,6 +398,10 @@ static Rules *compile(JValue *root,doc2struct_error *error) {
         }
     }
     if(r->arena.error[0])goto fail;
+    if(!ds_regex_index(r,&r->header_index,r->headers,r->nheaders,sizeof(Header),offsetof(Header,rx)) ||
+       !ds_regex_index(r,&r->heading_split_index,r->heading_split_before,r->nheading_split_before,sizeof(Regex*),0) ||
+       !ds_regex_index(r,&r->remove_index,r->remove,r->nremove,sizeof(Remove),offsetof(Remove,rx)) ||
+       !ds_regex_index(r,&r->linked_region_index,r->linked_regions,r->nlinked_regions,sizeof(Regex*),0))goto fail;
     return r;
 fail:
     copy_error(error,&r->arena);ds_rules_free(r);free(r);return NULL;

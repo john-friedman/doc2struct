@@ -96,9 +96,17 @@ typedef struct {
 typedef struct doc2struct_regex {
     pcre2_code *code;
     unsigned groups;
-    unsigned first_ascii, first_digit, caseless;
+    unsigned minimum_length;
+    unsigned char first[16]; /* Conservative possible ASCII start bytes. */
     struct doc2struct_regex *next;
 } Regex;
+typedef struct {
+    size_t *indices, count;
+} RegexCandidates;
+typedef struct {
+    RegexCandidates ascii[128];
+    Regex **regexes;
+} RegexIndex;
 typedef struct {
     Str name;
     Regex *rx;
@@ -126,13 +134,17 @@ typedef struct doc2struct_rules {
     Regex *regexes;
     Header *headers;
     size_t nheaders;
+    RegexIndex header_index;
     Regex **heading_split_before;
     size_t nheading_split_before;
+    RegexIndex heading_split_index;
     unsigned header_styles;
     Remove *remove;
     size_t nremove;
+    RegexIndex remove_index;
     Regex **linked_regions;
     size_t nlinked_regions;
+    RegexIndex linked_region_index;
     Column *columns;
     size_t ncolumns;
     TokenNormalization *token_normalizations;
@@ -159,10 +171,19 @@ typedef struct doc2struct_item {
     Vec *hrefs;
 } Item;
 typedef doc2struct_matrix Matrix;
+
+typedef struct {
+    int index;
+    Str title, matched;
+} HeaderMatch;
 typedef struct {
     Item *items;
     size_t nitems;
     Str display, rule;
+    const Rules *header_rules;
+    unsigned header_flags;
+    HeaderMatch header;
+    const RegexIndex *rejected[2];
 } TextView;
 typedef struct {
     Item *items;
@@ -280,8 +301,11 @@ int ds_flow_finish(Document *);
 Str ds_json(Document *, const Rules *, int, Arena *);
 int ds_tables(Document *, const Rules *);
 Regex *ds_regex(Rules *, Str, int);
+int ds_regex_index(Rules *, RegexIndex *, const void *, size_t, size_t, size_t);
+RegexCandidates ds_regex_candidates(const RegexIndex *, Str, size_t);
 int ds_match(Document *, Regex *, Str, int);
 int ds_search(Document *, Regex *, Str, size_t);
+int ds_prefix_possible(Document *, Regex *, Str);
 Str ds_group(Document *, Str, unsigned);
 Str ds_column_replace(Document *, const Column *, Str);
 void ds_rules_free(Rules *);
