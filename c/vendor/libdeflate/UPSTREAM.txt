@@ -1,0 +1,7 @@
+libdeflate v1.26
+https://github.com/ebiggers/libdeflate/tree/v1.26
+
+Unmodified decompression, zlib, Adler-32, allocation, and CPU-dispatch sources
+and their supporting headers. Compiled directly into doc2struct's static library;
+compression, gzip, programs, and upstream tests are not included.
+License: COPYING (MIT).

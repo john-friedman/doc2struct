@@ -52,7 +52,11 @@ class TextAdapterRules:
 
 @dataclass(frozen=True)
 class PDFAdapterRules:
-    """Opt-in native PDF policies; default retains the selected adapter's behavior."""
+    """Native PDF layout policies and exact embedded font metadata recovery.
+
+    font_recovery="glyphs" is accepted as a legacy alias for "metadata".
+    The native reader does not recognize glyph outlines against other fonts.
+    """
     clip_to_page: bool = DEFAULT_PDF_CLIP_TO_PAGE
     detect_decorations: bool = DEFAULT_PDF_DETECT_DECORATIONS
     layout: str = DEFAULT_PDF_LAYOUT

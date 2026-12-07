@@ -3,9 +3,7 @@ __pycache__/
 *.py[cod]
 *.pyd
 *.so
-!c/vendor/pdfium/runtime/**/*.so
 python/_native_source/
-python/src/doc2struct/_pdfium/
 *.egg-info/
 build/
 dist/
@@ -33,6 +31,8 @@ testing/
 experiments/
 results/
 benchmarks_work/
+/benchmarks/*
+!/benchmarks/download_data.py
 
 # local filing data
 data/

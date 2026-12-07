@@ -26,7 +26,7 @@ static size_t grid_merge_rules(GridRule *rules,size_t n,double tolerance) {
     for(i=0;i<n;i++) {
         if(kept && fabs(rules[i].position-rules[kept-1].position)<=tolerance &&
            rules[i].start<=rules[kept-1].end+tolerance) {
-            rules[kept-1].end=fmax(rules[kept-1].end,rules[i].end);
+            rules[kept-1].end=pdf_max(rules[kept-1].end,rules[i].end);
         } else rules[kept++]=rules[i];
     }
     return kept;
@@ -184,11 +184,11 @@ static int emit_ruled_box(PdfLayout *layout,const doc2struct_pdf_page *page,Grid
         while(end<used && glyphs[end].cell==glyphs[first].cell)end++;
         while(i<end) {
             size_t start=i++;double baseline=glyphs[start].glyph.y,rowfont=glyphs[start].glyph.font,left=1e30,right=-1e30;
-            while(i<end && fabs(glyphs[i].glyph.y-baseline)<.5*fmax(rowfont,glyphs[i].glyph.font)) {
+            while(i<end && fabs(glyphs[i].glyph.y-baseline)<.5*pdf_max(rowfont,glyphs[i].glyph.font)) {
                 if(glyphs[i].glyph.font>rowfont){rowfont=glyphs[i].glyph.font;baseline=glyphs[i].glyph.y;}i++;
             }
             if(i-start>1)qsort(glyphs+start,i-start,sizeof(*glyphs),grid_glyph_x);
-            for(k=start;k<i;k++){ordered[k]=glyphs[k].glyph;left=fmin(left,ordered[k].left);right=fmax(right,ordered[k].right);}
+            for(k=start;k<i;k++){ordered[k]=glyphs[k].glyph;left=pdf_min(left,ordered[k].left);right=pdf_max(right,ordered[k].right);}
             if(!ds_pdf_emit(layout,&view,(Fragment){start,i,left,right,baseline,rowfont,1},1,
                 cell.first_row,columns[cell.first_col],cell.last_row-cell.first_row+1,
                 columns[cell.last_col+1]-columns[cell.first_col],0))goto done;
@@ -218,10 +218,10 @@ static int layout_ruled_page(PdfLayout *layout,const doc2struct_pdf_page *page,u
     size_t i,j,nh,nv,kept=0;double font=0,tolerance,previous=-1e30;int result=0;
     if(page->count<40 || page->rule_count<6 || page->count>SIZE_MAX/sizeof(GridGlyph)-4098)return 0;
     for(i=0;i<page->count;i++)font+=page->glyphs[i].font;
-    font/=page->count;tolerance=fmax(.5,font*.05);
+    font/=page->count;tolerance=pdf_max(.5,font*.05);
     for(i=0;i<page->rule_count;i++) {
         const doc2struct_pdf_rule *r=page->rules+i;GridRule *out;double w=r->right-r->left,h=r->bottom-r->top;
-        if(r->structural || r->thickness>fmax(2,font*.25))continue;
+        if(r->structural || r->thickness>pdf_max(2,font*.25))continue;
         if(h<tolerance && w>2*font) {
             out=ds_push(&arena,&horizontal,sizeof(*out));if(!out)goto error;
             *out=(GridRule){(r->top+r->bottom)*.5,r->left,r->right,0};
@@ -244,8 +244,8 @@ static int layout_ruled_page(PdfLayout *layout,const doc2struct_pdf_page *page,u
     }
     box=boxes.p;
     for(i=0;i<nh+nv;i++)for(j=0;j<boxes.n;j++)if(grid_rule_root(rules,i)==box[j].root) {
-        if(i<nh){box[j].nh++;box[j].left=fmin(box[j].left,rules[i].start);box[j].right=fmax(box[j].right,rules[i].end);box[j].top=fmin(box[j].top,rules[i].position);box[j].bottom=fmax(box[j].bottom,rules[i].position);}
-        else {box[j].nv++;box[j].left=fmin(box[j].left,rules[i].position);box[j].right=fmax(box[j].right,rules[i].position);box[j].top=fmin(box[j].top,rules[i].start);box[j].bottom=fmax(box[j].bottom,rules[i].end);}break;
+        if(i<nh){box[j].nh++;box[j].left=pdf_min(box[j].left,rules[i].start);box[j].right=pdf_max(box[j].right,rules[i].end);box[j].top=pdf_min(box[j].top,rules[i].position);box[j].bottom=pdf_max(box[j].bottom,rules[i].position);}
+        else {box[j].nv++;box[j].left=pdf_min(box[j].left,rules[i].position);box[j].right=pdf_max(box[j].right,rules[i].position);box[j].top=pdf_min(box[j].top,rules[i].start);box[j].bottom=pdf_max(box[j].bottom,rules[i].end);}break;
     }
     if(boxes.n>256)goto done;
     if(boxes.n>1)qsort(box,boxes.n,sizeof(*box),ruled_box_order);
@@ -262,7 +262,7 @@ static int layout_ruled_page(PdfLayout *layout,const doc2struct_pdf_page *page,u
             }
             if(!left_edge||!right_edge)continue;
             grid_rule_join(rules,box[i].root,box[j].root);box[i].root=grid_rule_root(rules,box[i].root);
-            box[i].bottom=fmax(box[i].bottom,box[j].bottom);box[i].nh+=box[j].nh;box[i].nv+=box[j].nv;box[j].nh=0;
+            box[i].bottom=pdf_max(box[i].bottom,box[j].bottom);box[i].nh+=box[j].nh;box[i].nv+=box[j].nv;box[j].nh=0;
         }
     }
     for(i=0;i<boxes.n;i++)if(box[i].nh>=3 && box[i].nv>=3 && box[i].bottom-box[i].top>=3*font) {
@@ -271,7 +271,7 @@ static int layout_ruled_page(PdfLayout *layout,const doc2struct_pdf_page *page,u
             const Glyph *g=page->glyphs+j;double x=(g->left+g->right)*.5;
             if(x>=box[i].left && x<box[i].right && g->y>=box[i].top && g->y<box[i].bottom) {
                 digits+=g->unicode>='0' && g->unicode<='9';letters+=(g->unicode>='A'&&g->unicode<='Z')||(g->unicode>='a'&&g->unicode<='z');
-                first_text=fmin(first_text,x);last_text=fmax(last_text,x);
+                first_text=pdf_min(first_text,x);last_text=pdf_max(last_text,x);
             }
         }
         /* A frame around a single text column does not define a whole table.
@@ -287,14 +287,14 @@ static int layout_ruled_page(PdfLayout *layout,const doc2struct_pdf_page *page,u
         box[i].top<box[j].bottom && box[j].top<box[i].bottom)goto done;
     for(i=0;i<kept;) {
         size_t end=i+1,k;double bottom=box[i].bottom;
-        while(end<kept && box[end].top<bottom){bottom=fmax(bottom,box[end].bottom);end++;}
+        while(end<kept && box[end].top<bottom){bottom=pdf_max(bottom,box[end].bottom);end++;}
         for(j=i;j<end;j++)for(k=j+1;k<end;k++)
             if(box[j].left<box[k].right && box[k].left<box[j].right)goto done;
         i=end;
     }
     for(i=0;i<kept;) {
         size_t end=i+1;double top=box[i].top,bottom=box[i].bottom,left=-1e30;
-        while(end<kept && box[end].top<bottom){bottom=fmax(bottom,box[end].bottom);end++;}
+        while(end<kept && box[end].top<bottom){bottom=pdf_max(bottom,box[end].bottom);end++;}
         qsort(box+i,end-i,sizeof(*box),ruled_box_x);
         if(!region_part(layout,page,-1e30,previous,1e30,top,depth+1))goto error;
         for(j=i;j<end;j++) {

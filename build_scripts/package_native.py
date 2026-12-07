@@ -1,7 +1,6 @@
 """Build, install, verify, and archive the C SDK and standalone CLI.
 
-Run from any directory with a C toolchain and CMake on PATH. PDFium must already
-be present in c/vendor/pdfium/runtime/<platform> (or supplied as a CMake option).
+Run from any directory with a C toolchain and CMake on PATH.
 Linux releases run this in manylinux_2_34 on the target architecture.
 """
 import argparse
@@ -44,8 +43,7 @@ Run the standalone parser from any directory:
   bin/doc2struct_parse input.html SEC:10-K
   bin/doc2struct_parse input.pdf
 
-Output is JSON on stdout. Keep the private PDFium library beside the executable
-in bin/. DOC2STRUCT_PDFIUM_LIBRARY can override it with an absolute path.
+Output is JSON on stdout. PDF parsing is built into the executable.
 The CLI currently accepts HTML and PDF. The C/Python APIs also accept text and
 partial SGML; callers choose the input syntax explicitly.
 
@@ -55,23 +53,20 @@ Mac binaries require macOS 14 or newer. Windows binaries target x64 Windows 10+.
 '''.format(version=version, platform=args.platform)
             if kind == 'sdk':
                 usage += '''
-This SDK contains a static C11 library, headers, the CLI, and private PDFium.
+This SDK contains a static C11 library, headers, and the CLI.
 Windows SDK consumers need an MSVC-compatible toolchain and its dynamic CRT.
 Configure your CMake project with -DCMAKE_PREFIX_PATH=/path/to/unpacked/sdk:
 
   find_package(doc2struct CONFIG REQUIRED)
   target_link_libraries(your_app PRIVATE doc2struct::doc2struct)
 
-The package exports doc2struct_PDFIUM_LIBRARY, an absolute path to its bundled
-engine. Pass that UTF-8 path to doc2struct_pdfium_init() before parsing PDFs.
-When distributing your own executable, copy the runtime and accompanying
-licenses, then initialize it using the runtime's deployed absolute path.
+PDF parsing needs no external engine or runtime initialization.
 '''
             (stage / 'USAGE.txt').write_text(usage, encoding='utf-8')
             archive_format = 'zip' if args.platform.startswith('win') else 'gztar'
             archive = Path(shutil.make_archive(str(output / name), archive_format, root_dir=temp, base_dir=name))
             # Relocate the archive before checking it; original build/stage paths
-            # must not supply libraries, headers, or the PDF runtime by accident.
+            # must not supply libraries or headers by accident.
             unpacked = Path(temp) / 'unpacked'
             shutil.unpack_archive(archive, unpacked)
             native_smoke(unpacked / name, sdk=kind == 'sdk')

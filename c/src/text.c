@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <ctype.h>
 #include "unicode_data.h"
+#include "unicode_index.h"
 #include "scan.h"
 
 uint32_t ds_utf8(const char *p, size_t n, size_t *step) {
@@ -63,7 +64,10 @@ static size_t encode(char *p, uint32_t c) {
     return 4;
 }
 static const UnicodeEntry *entry(uint32_t cp) {
-    size_t l = 0, r = sizeof(unicode_entries) / sizeof(*unicode_entries);
+    size_t page=cp>>8,l,r;
+    if(page>=sizeof(unicode_pages)/sizeof(*unicode_pages)-1) return NULL;
+    l=unicode_pages[page];r=unicode_pages[page+1];
+    if(l==r || cp<unicode_entries[l].cp || cp>unicode_entries[r-1].cp) return NULL;
     while (l < r) {
         size_t m = l + (r - l) / 2;
         if (unicode_entries[m].cp < cp)
@@ -246,10 +250,29 @@ Str ds_lower(Arena *a, Str s) {
         p[s.n] = 0;
         return (Str){p, s.n};
     }
+    /* Find an actual case change before allocating. Currency, punctuation,
+     * already-lowercase scripts and replacement characters often need none. */
+    i=first;
+    if(i) { unsigned char last=(unsigned char)s.p[i-1];preceding=(last>='A'&&last<='Z')||(last>='a'&&last<='z'); }
+    while(i<s.n) {
+        if((unsigned char)s.p[i]<128) {
+            size_t run=ds_upper_or_nonascii(s.p+i,s.n-i);
+            if(!run) break;
+            unsigned char last=(unsigned char)s.p[i+run-1];preceding=(last>='A'&&last<='Z')||(last>='a'&&last<='z');
+            i+=run;continue;
+        }
+        uint32_t cp=ds_utf8(s.p+i,s.n-i,&k);const UnicodeEntry *e=entry(cp);
+        if(e && e->lower) break;
+        unsigned f=e?e->flags:0;if(!(f&8)) preceding=(f&6)!=0;
+        i+=k;
+    }
+    if(i==s.n) return s;
+    first=i;
     p = ds_alloc_uninit(a, s.n * 3 + 1);
     if (!p)
         return (Str){0};
-    for (i = 0; i < s.n; i += k) {
+    if(first) memcpy(p,s.p,first);j=first;
+    for (i = first; i < s.n; i += k) {
         if ((unsigned char)s.p[i] < 128) {
             size_t run = ds_nonascii(s.p + i, s.n - i);
             unsigned char last = (unsigned char)s.p[i + run - 1];
@@ -261,7 +284,7 @@ Str ds_lower(Arena *a, Str s) {
         }
         uint32_t cp = ds_utf8(s.p + i, s.n - i, &k);
         const UnicodeEntry *e = cp >= 128 ? entry(cp) : NULL;
-        unsigned f = uflags(cp);
+        unsigned f = e?e->flags:0;
         const char *lower = e ? e->lower : NULL;
         if (cp == 0x3a3 && preceding) {
             size_t x = i + k, step;
@@ -300,29 +323,37 @@ enum { TEXT_ASCII = 1, TEXT_UPPER = 2, TEXT_NORMAL_SPACE = 4 };
 
 /* Summarize the exact logical text. Whitespace runs may cross SIMD blocks. */
 static unsigned rule_facts(Str s) {
-    unsigned facts = TEXT_ASCII | TEXT_NORMAL_SPACE;
-    size_t i = 0;
-    int previous_space = 0;
-    for (; s.n - i >= 16; i += 16) {
-        AsciiMasks masks = ds_ascii_masks(s.p + i);
-        if (masks.nonascii) return 0;
-        if (masks.upper) facts |= TEXT_UPPER;
-        if (masks.space != masks.plain_space ||
-            (masks.plain_space & (masks.plain_space << DS_MASK_STEP)) ||
-            ((!i || previous_space) && (masks.plain_space & 1)))
-            facts &= ~TEXT_NORMAL_SPACE;
-        previous_space = (masks.plain_space & (UINT64_C(1) << (15 * DS_MASK_STEP))) != 0;
+    unsigned facts=TEXT_ASCII|TEXT_NORMAL_SPACE;size_t i=0;int previous_space=0;
+    while(i<s.n) {
+        if(s.n-i>=16) {
+            AsciiMasks masks=ds_ascii_masks(s.p+i);
+            if(!masks.nonascii) {
+                if(masks.upper) facts|=TEXT_UPPER;
+                if(masks.space!=masks.plain_space || (masks.plain_space&(masks.plain_space<<DS_MASK_STEP)) ||
+                   ((!i||previous_space)&&(masks.plain_space&1))) facts&=~TEXT_NORMAL_SPACE;
+                previous_space=(masks.plain_space&(UINT64_C(1)<<(15*DS_MASK_STEP)))!=0;
+                i+=16;continue;
+            }
+        }
+        unsigned char c=(unsigned char)s.p[i];
+        if(c<128) {
+            if(c>='A' && c<='Z') facts|=TEXT_UPPER;
+            if(ds_ascii_space(c)) {
+                if(c!=' ' || !i || previous_space) facts&=~TEXT_NORMAL_SPACE;
+                previous_space=1;
+            } else previous_space=0;
+            i++;
+        } else {
+            size_t step;uint32_t cp=ds_utf8(s.p+i,s.n-i,&step);const UnicodeEntry *e=entry(cp);
+            facts&=~TEXT_ASCII;
+            if(e && e->lower) facts|=TEXT_UPPER;
+            if((e && (e->flags&1)) || cp==0x200b) { facts&=~TEXT_NORMAL_SPACE;previous_space=1; }
+            else previous_space=0;
+            i+=step;
+        }
+        if(!(facts&TEXT_ASCII) && (facts&TEXT_UPPER) && !(facts&TEXT_NORMAL_SPACE)) return 0;
     }
-    for (; i < s.n; i++) {
-        unsigned char c = (unsigned char)s.p[i];
-        if (c >= 128) return 0;
-        if (c >= 'A' && c <= 'Z') facts |= TEXT_UPPER;
-        if (ds_ascii_space(c)) {
-            if (c != ' ' || !i || previous_space) facts &= ~TEXT_NORMAL_SPACE;
-            previous_space = 1;
-        } else previous_space = 0;
-    }
-    if (previous_space) facts &= ~TEXT_NORMAL_SPACE;
+    if(previous_space) facts&=~TEXT_NORMAL_SPACE;
     return facts;
 }
 
@@ -380,8 +411,8 @@ Str ds_rule_text(Arena *a, Str source) {
     int space = 0;
     if (!source.p) return source;
     facts = rule_facts(source);
-    if (!(facts & TEXT_ASCII)) return unicode_rule_text(a, source);
     if ((facts & TEXT_NORMAL_SPACE) && !(facts & TEXT_UPPER)) return source;
+    if (!(facts & TEXT_ASCII)) return (facts & TEXT_NORMAL_SPACE)?ds_lower(a,source):unicode_rule_text(a,source);
     if (source.n == SIZE_MAX) {
         snprintf(a->error, sizeof(a->error), "text too large");
         return (Str){0};

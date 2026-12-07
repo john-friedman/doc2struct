@@ -42,13 +42,10 @@ def check_rows(rows):
 
 def python_smoke():
     import doc2struct as d
-    from validate_pdfium import validate
 
     package = Path(d.__file__).resolve().parent
     if package == Path(__file__).resolve().parents[1] / 'python/src/doc2struct':
         raise AssertionError('Smoke check must import an installed wheel')
-    suffix = '.dll' if sys.platform == 'win32' else '.dylib' if sys.platform == 'darwin' else '.so'
-    validate(package / '_pdfium' / ('doc2struct_pdfium' + suffix))
     for rows in (
         d.parse_html(b'<h1>Item 1A. Risk Factors</h1><p>Release smoke marker.</p>', rules='SEC:10-K'),
         d.parse_text(b'Release smoke marker.'),
@@ -65,8 +62,7 @@ def python_smoke():
 def native_smoke(prefix, *, sdk=False):
     prefix = prefix.resolve()
     executable = prefix / 'bin' / ('doc2struct_parse.exe' if os.name == 'nt' else 'doc2struct_parse')
-    # No environment override: the CLI must find the runtime in its own bundle.
-    env = {key: value for key, value in os.environ.items() if key != 'DOC2STRUCT_PDFIUM_LIBRARY'}
+    env = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix='doc2struct-release-') as temp:
         work = Path(temp)
         for name, content in (
@@ -85,7 +81,7 @@ find_package(doc2struct CONFIG REQUIRED)
 add_executable(consumer main.c)
 target_link_libraries(consumer PRIVATE doc2struct::doc2struct)
 enable_testing()
-add_test(NAME sdk_consumer COMMAND consumer "${doc2struct_PDFIUM_LIBRARY}")
+add_test(NAME sdk_consumer COMMAND consumer)
 ''', encoding='utf-8')
             (work / 'main.c').write_text('''#include <doc2struct/doc2struct.h>
 #include <stdio.h>
@@ -93,7 +89,6 @@ add_test(NAME sdk_consumer COMMAND consumer "${doc2struct_PDFIUM_LIBRARY}")
 int main(int argc, char **argv) {
     doc2struct_error error = {{0}};
     const char *text = "Release smoke marker.";
-    if (argc != 2 || !doc2struct_pdfium_init(argv[1], &error)) return 1;
     doc2struct_parser *p = doc2struct_parser_new(0, &error);
     doc2struct_rules *r = doc2struct_rules_preset(NULL, &error);
     if (!p || !r) return 2;

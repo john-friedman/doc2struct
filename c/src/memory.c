@@ -94,22 +94,26 @@ void ds_pool_clear(ArenaPool *pool) {
     pool->blocks = NULL;
     pool->bytes = 0;
 }
+int ds_vec_grow(Arena *a, Vec *v, size_t width) {
+    size_t cap = v->cap ? v->cap * 2 : 16;
+    void *p;
+    if (cap < v->cap || cap > SIZE_MAX / width) {
+        snprintf(a->error, sizeof(a->error), "array too large");
+        return 0;
+    }
+    p = ds_alloc_uninit(a, cap * width);
+    if (!p)
+        return 0;
+    if (v->n)
+        memcpy(p, v->p, v->n * width);
+    v->p = p;
+    v->cap = cap;
+    return 1;
+}
 void *ds_push(Arena *a, Vec *v, size_t width) {
     if (v->n == v->cap) {
-        size_t cap = v->cap ? v->cap * 2 : 16;
-        void *p;
-        if (cap < v->cap || cap > SIZE_MAX / width) {
-            snprintf(a->error, sizeof(a->error), "array too large");
-            return NULL;
-        }
-        p = ds_alloc_uninit(a, cap * width);
-        if (!p)
-            return NULL;
-        if (v->n)
-            memcpy(p, v->p, v->n * width);
-        memset((char *)p + v->n * width, 0, (cap - v->n) * width);
-        v->p = p;
-        v->cap = cap;
+        if (!ds_vec_grow(a, v, width)) return NULL;
+        memset((char *)v->p + v->n * width, 0, (v->cap - v->n) * width);
     }
     return (char *)v->p + v->n++ * width;
 }

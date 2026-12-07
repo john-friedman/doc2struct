@@ -2,14 +2,33 @@
  * length. A spanning title stays above the columns it spans. Glyphs retain
  * their original page coordinates throughout recursive partitioning. */
 typedef struct { double top,bottom; } RegionBand;
+static int region_date_schedule(const doc2struct_pdf_page *page) {
+    size_t i,dates=0,characters=0;
+    for(i=0;i<page->count;) {
+        size_t start=i,end=i,letters=0,k;Cell cell={0};Fragment fragment={0};uint32_t cp=page->glyphs[i].unicode;
+        if(!((cp>='A'&&cp<='Z')||(cp>='a'&&cp<='z'))) { i++;continue; }
+        while(end<page->count && ((page->glyphs[end].unicode>='A'&&page->glyphs[end].unicode<='Z')||
+              (page->glyphs[end].unicode>='a'&&page->glyphs[end].unicode<='z'))) { end++;letters++; }
+        i=end;if(letters<3 || letters>9)continue;
+        for(k=0;k<2 && end<page->count && page->glyphs[end].unicode>='0'&&page->glyphs[end].unicode<='9';k++)end++;
+        if(end==page->count || page->glyphs[end++].unicode!=',')continue;
+        for(k=0;k<4 && end<page->count && page->glyphs[end].unicode>='0'&&page->glyphs[end].unicode<='9';k++)end++;
+        if(k!=4 || !pdf_same_line(page->glyphs+start,page->glyphs+end-1))continue;
+        fragment.first=start;fragment.end=end;cell.end=1;cell.characters=end-start;cell.last=page->glyphs[end-1].unicode;
+        if(date_cell(page->glyphs,&fragment,&cell)) { dates++;characters+=end-start;i=end; }
+    }
+    /* Typed schedules are not newspaper columns. Their decorative cell
+     * borders must not partition one schedule into unrelated page regions. */
+    return dates>=12 && characters>page->count/2;
+}
 static int region_numeric_body(const doc2struct_pdf_page *page) {
     size_t i,numbers=0,digits=0;
     for (i=0;i<page->count;) {
         size_t first=i++,j,ndigits=0,value=0;
         int numeric=1;
         while (i<page->count && !page->glyphs[i].space_before &&
-               same_line(page->glyphs+i-1,page->glyphs+i) &&
-               gap(page->glyphs+i-1,page->glyphs+i)<.4*page->glyphs[i].font)i++;
+               pdf_same_line(page->glyphs+i-1,page->glyphs+i) &&
+               pdf_glyph_gap(page->glyphs+i-1,page->glyphs+i)<.4*page->glyphs[i].font)i++;
         for (j=first;j<i;j++) {
             uint32_t cp=page->glyphs[j].unicode;
             if (cp>='0' && cp<='9') { ndigits++;digits++;if(ndigits<=4)value=value*10+cp-'0'; }
@@ -34,7 +53,7 @@ static int region_columns_allowed(const doc2struct_pdf_page *page,double cut,dou
         const doc2struct_pdf_rule *r=page->rules+i;
         if(r->right-r->left<8*font || fabs(r->bottom-r->top)>font*.2 || r->thickness>font*.25)continue;
         if(r->left<cut-font && r->right>cut+font) {
-            crossing++;cross_top=fmin(cross_top,r->top);cross_bottom=fmax(cross_bottom,r->bottom);
+            crossing++;cross_top=pdf_min(cross_top,r->top);cross_bottom=pdf_max(cross_bottom,r->bottom);
         }
         if(r->right<=cut+font && r->left<cut-8*font)own_left++;
         if(r->left>=cut-font && r->right>cut+8*font)own_right++;
@@ -49,7 +68,7 @@ static int region_columns_allowed(const doc2struct_pdf_page *page,double cut,dou
         size_t paired=0,value_rows=0;
         for(i=0;i<page->count;i++) {
             const Glyph *g=page->glyphs+i;uint32_t cp=g->unicode;
-            unsigned y=(unsigned)fmin(255,fmax(0,(g->y-top)/(bottom-top)*255));
+            unsigned y=(unsigned)pdf_min(255,pdf_max(0,(g->y-top)/(bottom-top)*255));
             if(g->right<cut && ((cp>='A'&&cp<='Z')||(cp>='a'&&cp<='z')||(cp>='0'&&cp<='9')))labels[y]=1;
             if(g->left>cut && cp>='0'&&cp<='9')values[y]=1;
         }
@@ -63,12 +82,12 @@ static int region_columns_allowed(const doc2struct_pdf_page *page,double cut,dou
     for(i=0;i<page->count;) {
         size_t first=i++,j,letters=0,digits=0;uint32_t last=0;
         while(i<page->count && !page->glyphs[i].space_before &&
-              same_line(page->glyphs+i-1,page->glyphs+i) && gap(page->glyphs+i-1,page->glyphs+i)<.4*page->glyphs[i].font)i++;
+              pdf_same_line(page->glyphs+i-1,page->glyphs+i) && pdf_glyph_gap(page->glyphs+i-1,page->glyphs+i)<.4*page->glyphs[i].font)i++;
         for(j=first;j<i;j++) {
             uint32_t cp=page->glyphs[j].unicode;
             letters+=(cp>='A'&&cp<='Z')||(cp>='a'&&cp<='z');digits+=cp>='0'&&cp<='9';last=cp;
         }
-        if(digits && !letters && page->glyphs[first].left<left+fmax(3*font,.06*(right-left)) &&
+        if(digits && !letters && page->glyphs[first].left<left+pdf_max(3*font,.06*(right-left)) &&
            fabs(page->glyphs[first].y-last_prefix)>.5*font){prefixes++;last_prefix=page->glyphs[first].y;}
         if(letters>=2 && (last=='.'||last=='?'||last=='!'||last==';'))
             sentences[page->glyphs[first].left>cut]++;
@@ -78,25 +97,24 @@ static int region_columns_allowed(const doc2struct_pdf_page *page,double cut,dou
     if(prefixes>=6)return 0;
     return sentences[0]>=3 || sentences[1]>=3;
 }
-static double region_gutter(const doc2struct_pdf_page *page,RegionBand *bands,size_t *nbands) {
+static double region_gutter(const doc2struct_pdf_page *page,RegionBand *bands,size_t *nbands,int numeric) {
     uint64_t occupied[256][4]={{0}},rows[4]={0};
     unsigned coverage[256]={0},total=0,limit;
     double left=1e30,right=-1e30,top=1e30,bottom=-1e30,font=0,best_width=0,cut=0;
     size_t i,start=0;
-    int numeric=region_numeric_body(page);
     *nbands=0;
     if (page->count<160) return 0;
     for (i=0;i<page->count;i++) {
         const Glyph *g=page->glyphs+i;
-        left=fmin(left,g->left);right=fmax(right,g->right);
-        top=fmin(top,g->y);bottom=fmax(bottom,g->y);font+=g->font;
+        left=pdf_min(left,g->left);right=pdf_max(right,g->right);
+        top=pdf_min(top,g->y);bottom=pdf_max(bottom,g->y);font+=g->font;
     }
     font/=page->count;
     if (right-left<12*font || bottom-top<8*font) return 0;
     for (i=0;i<page->count;i++) {
         const Glyph *g=page->glyphs+i;
         int a=(int)floor((g->left-left)/(right-left)*255),b=(int)ceil((g->right-left)/(right-left)*255),x;
-        unsigned y=(unsigned)fmin(255,fmax(0,(g->y-top)/(bottom-top)*255));
+        unsigned y=(unsigned)pdf_min(255,pdf_max(0,(g->y-top)/(bottom-top)*255));
         if (a<0) a=0;if (b>255) b=255;
         rows[y/64]|=UINT64_C(1)<<(y%64);
         for (x=a;x<=b;x++) occupied[x][y/64]|=UINT64_C(1)<<(y%64);
@@ -113,7 +131,7 @@ static double region_gutter(const doc2struct_pdf_page *page,RegionBand *bands,si
         if (start) {
             double width=(i-start)*(right-left)/255,candidate=left+(start+i)*.5*(right-left)/255;
             size_t letters_left=0,letters_right=0,k;
-            if (width>=fmax(.65*font,.012*(right-left)) && width>best_width) {
+            if (width>=pdf_max(.65*font,.012*(right-left)) && width>best_width) {
                 for (k=0;k<page->count;k++) {
                     const Glyph *g=page->glyphs+k;
                     if (!((g->unicode>='A' && g->unicode<='Z') || (g->unicode>='a' && g->unicode<='z'))) continue;
@@ -129,7 +147,7 @@ static double region_gutter(const doc2struct_pdf_page *page,RegionBand *bands,si
     }
     if (!cut) return 0;
     {
-        size_t x=(size_t)fmin(255,fmax(0,(cut-left)/(right-left)*255)),y;
+        size_t x=(size_t)pdf_min(255,pdf_max(0,(cut-left)/(right-left)*255)),y;
         for (y=0;y<256;y++) if (occupied[x][y/64]&(UINT64_C(1)<<(y%64))) {
             double baseline=top+y*(bottom-top)/255;
             RegionBand band={baseline-.75*font,baseline+.75*font};
@@ -157,7 +175,7 @@ static int region_part(PdfLayout *layout,const doc2struct_pdf_page *page,
         const Glyph *g=page->glyphs+i;
         double x=(g->left+g->right)*.5;
         if (x>=left && x<right && g->y>=top && g->y<bottom) {
-            glyphs[part.count++]=*g;minx=fmin(minx,g->left);maxx=fmax(maxx,g->right);
+            glyphs[part.count++]=*g;minx=pdf_min(minx,g->left);maxx=pdf_max(maxx,g->right);
         }
     }
     if (!part.count) { free(glyphs);return 1; }
@@ -167,8 +185,8 @@ static int region_part(PdfLayout *layout,const doc2struct_pdf_page *page,
         for (i=0;i<page->rule_count;i++) {
             doc2struct_pdf_rule rule=page->rules[i];
             if (rule.right<left || rule.left>=right || rule.bottom<top || rule.top>=bottom) continue;
-            rule.left=fmax(left,rule.left);rule.right=fmin(right,rule.right);
-            rule.top=fmax(top,rule.top);rule.bottom=fmin(bottom,rule.bottom);
+            rule.left=pdf_max(left,rule.left);rule.right=pdf_min(right,rule.right);
+            rule.top=pdf_max(top,rule.top);rule.bottom=pdf_min(bottom,rule.bottom);
             rules[part.rule_count++]=rule;
         }
     }
@@ -183,10 +201,11 @@ static int region_part(PdfLayout *layout,const doc2struct_pdf_page *page,
 static int layout_regions(PdfLayout *layout,const doc2struct_pdf_page *page,unsigned depth) {
     RegionBand bands[32];
     size_t count=0,i;
-    double cut,top=-1e30;
+    double cut,top=-1e30;int numeric=region_numeric_body(page);
+    if(numeric && region_date_schedule(page))return layout_experimental(layout,page,2);
     if(depth<6){int grid=layout_ruled_page(layout,page,depth);if(grid)return grid>0;}
-    cut=depth<8?region_gutter(page,bands,&count):0;
-    if (!cut) return layout_experimental(layout,page,region_numeric_body(page)?0:2);
+    cut=depth<8?region_gutter(page,bands,&count,numeric):0;
+    if (!cut) return layout_experimental(layout,page,numeric?0:2);
     for (i=0;i<=count;i++) {
         double bottom=i<count?bands[i].top:1e30;
         if (!region_part(layout,page,-1e30,top,cut,bottom,depth+1) ||

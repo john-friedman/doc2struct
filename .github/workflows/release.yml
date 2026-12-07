@@ -32,59 +32,8 @@ jobs:
               assert os.environ['GITHUB_REF_NAME'] == 'v' + version, 'Tag must match DOC2STRUCT_VERSION'
           print('Building doc2struct ' + version)
 
-  pdfium:
-    needs: version
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            runtime: linux_x86_64
-            args: --target-cpu x64
-          - runner: ubuntu-24.04
-            runtime: linux_arm64
-            args: --target-cpu arm64
-          - runner: windows-2022
-            runtime: win_amd64
-            args: ""
-          - runner: macos-15
-            runtime: macos_arm64
-            args: ""
-          - runner: macos-15-intel
-            runtime: macos_x86_64
-            args: ""
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-      - name: Install Linux build prerequisites
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libglib2.0-dev
-      - uses: actions/cache@v4
-        id: runtime-cache
-        with:
-          path: c/vendor/pdfium/runtime/${{ matrix.runtime }}
-          key: pdfium-${{ matrix.runner }}-${{ matrix.runtime }}-${{ hashFiles('build_scripts/build_pdfium.py', 'build_scripts/validate_pdfium.py', 'c/vendor/pdfium/bridge.cpp', 'c/vendor/pdfium/bridge.h', 'c/vendor/pdfium/text_mode.h', 'c/vendor/pdfium/text_extraction.patch') }}
-      - name: Build pinned private PDFium once per platform
-        if: steps.runtime-cache.outputs.cache-hit != 'true'
-        run: python build_scripts/build_pdfium.py --fetch --jobs 4 ${{ matrix.args }}
-      - name: Validate engine bundle
-        shell: bash
-        run: |
-          extra=""
-          if [ "${{ matrix.runtime }}" = linux_arm64 ]; then extra="--no-load"; fi
-          python build_scripts/validate_pdfium.py c/vendor/pdfium/runtime/${{ matrix.runtime }}/doc2struct_pdfium.* $extra
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pdfium-${{ matrix.runtime }}
-          path: c/vendor/pdfium/runtime/${{ matrix.runtime }}/
-          if-no-files-found: error
-
   wheels:
-    needs: pdfium
+    needs: version
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -108,10 +57,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: pdfium-${{ matrix.runtime }}
-          path: c/vendor/pdfium/runtime/${{ matrix.runtime }}
       - uses: pypa/cibuildwheel@v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
@@ -122,7 +67,7 @@ jobs:
           if-no-files-found: error
 
   native:
-    needs: pdfium
+    needs: version
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -151,10 +96,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - uses: actions/download-artifact@v4
-        with:
-          name: pdfium-${{ matrix.runtime }}
-          path: c/vendor/pdfium/runtime/${{ matrix.runtime }}
       - name: Package Linux SDK and CLI on their target architecture
         if: runner.os == 'Linux'
         run: >-
@@ -173,24 +114,13 @@ jobs:
           if-no-files-found: error
 
   sdist:
-    needs: pdfium
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: pdfium-*
-          path: build/runtimes
-      - name: Include all platform engines in the source distribution
-        shell: python
-        run: |
-          import pathlib, shutil
-          for bundle in pathlib.Path('build/runtimes').glob('pdfium-*'):
-              key = bundle.name.removeprefix('pdfium-')
-              shutil.copytree(bundle, pathlib.Path('c/vendor/pdfium/runtime') / key, dirs_exist_ok=True)
       - run: python -m pip install build
       - run: python -m build --sdist
       - name: Build and exercise a wheel from the isolated source archive

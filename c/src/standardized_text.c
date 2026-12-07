@@ -11,14 +11,14 @@ static int same(const Item *a, const Item *b) {
            (!a->run.has_font || a->run.font == b->run.font);
 }
 static int append_item(Document *d, Vec *v, Item item) {
-    Item *p = ds_push(&d->arena, v, sizeof(Item));
+    Item *p = ds_push_uninit(&d->arena, v, sizeof(Item));
     if (!p)
         return 0;
     *p = item;
     return 1;
 }
 static int append_line(Document *d, Vec *v, Line line) {
-    Line *p = ds_push(&d->arena, v, sizeof(Line));
+    Line *p = ds_push_uninit(&d->arena, v, sizeof(Line));
     if (!p)
         return 0;
     *p = line;
@@ -1187,7 +1187,7 @@ static int classify(Document *d, const Rules *r, Vec *lines) {
                 }
                 while (active.n && ((Line *)active.p)[active.n - 1].level >= ln.level)
                     active.n--;
-                slot = ds_push(&d->arena, &active, sizeof(Line));
+                slot = ds_push_uninit(&d->arena, &active, sizeof(Line));
                 if (!slot)
                     return 0;
                 *slot = ln;
@@ -1516,7 +1516,7 @@ static int merge_rows(Document *d, const Rules *rules, int kind) {
                         return 0;
                     *part = rows[row].text;
                     for (k = 0; k < rows[row].nitems; k++) {
-                        Item *item = ds_push(&d->arena, &items, sizeof(Item));
+                        Item *item = ds_push_uninit(&d->arena, &items, sizeof(Item));
                         if (!item)
                             return 0;
                         *item = rows[row].items[k];

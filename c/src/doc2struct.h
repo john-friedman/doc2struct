@@ -61,7 +61,7 @@ enum {
 
 typedef struct {
     int clip_to_page, detect_decorations, region_layout;
-    int font_recovery; /* 0: selected adapter's original policy, 1: metadata, 2: glyphs. */
+    int font_recovery; /* Default/exact metadata recovery; 2 is the legacy glyphs alias. */
 } PdfOptions;
 
 typedef struct {
@@ -254,6 +254,13 @@ void *ds_alloc_uninit(Arena *, size_t);
 void ds_arena_free(Arena *);
 void ds_pool_clear(ArenaPool *);
 void *ds_push(Arena *, Vec *, size_t);
+int ds_vec_grow(Arena *, Vec *, size_t);
+/* Assign the complete element before reading it; spare capacity is uninitialized.
+ * Use this consistently for a vector rather than mixing it with ds_push. */
+static inline void *ds_push_uninit(Arena *a, Vec *v, size_t width) {
+    if (v->n == v->cap && !ds_vec_grow(a, v, width)) return NULL;
+    return (char *)v->p + v->n++ * width;
+}
 void *ds_map_get(Map *, Str);
 void **ds_map_slot(Arena *, Map *, Str);
 int ds_map_put(Arena *, Map *, Str, void *);

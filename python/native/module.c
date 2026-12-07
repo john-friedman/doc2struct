@@ -1344,18 +1344,6 @@ static PyObject *parse_html(PyObject *self, PyObject *args) {
 static PyObject *parse_native(PyObject *self, PyObject *args) {
     return parse_html_impl(self, args, 1);
 }
-static PyObject *pdfium_init(PyObject *self, PyObject *path) {
-    const char *name = PyUnicode_AsUTF8(path);
-    doc2struct_error error;
-    int ok;
-    if (!name) return NULL;
-    Py_BEGIN_ALLOW_THREADS
-    ok = doc2struct_pdfium_init(name, &error);
-    Py_END_ALLOW_THREADS
-    if (!ok) { native_error(error.message); return NULL; }
-    Py_RETURN_NONE;
-}
-
 static PyObject *pdf_impl(PyObject *self, PyObject *args, int instructions) {
     PyObject *pdf, *capsule = NULL, *parser_capsule = Py_None, *owner = NULL, *result = NULL;
     NativeParser *parser;
@@ -1628,7 +1616,6 @@ static PyMethodDef methods[] = {
     {"parse_partialsgml", parse_partialsgml, METH_VARARGS, "Parse partial SGML through native layout and standardization."},
     {"text_instructions", text_instructions, METH_VARARGS, "Convert plain text to native instructions."},
     {"partialsgml_instructions", partialsgml_instructions, METH_VARARGS, "Convert text with partial SGML to native instructions."},
-    {"pdfium_init", pdfium_init, METH_O, "Initialize the required private PDFium engine."},
     {"parse_pdf", parse_pdf, METH_VARARGS, "Extract, lay out and standardize PDF bytes in C."},
     {"pdf_instructions", pdf_instructions, METH_VARARGS, "Extract PDF instructions in C."},
     {"merge_rules",merge_rules,METH_VARARGS,"Extend rules using native merge semantics."},

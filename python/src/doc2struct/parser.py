@@ -24,6 +24,12 @@ def parse_pdf(pdf: bytes, rules=None, *, adapter=None):
     Set adapter="pdf_adapter_experimental" to opt into geometric table layout.
     rules="PDF:PARSEBENCH" selects that layout plus the bundled pdf_parsebench
     extraction and standardization policies. OCR is not performed.
+
+    Uses embedded Unicode maps, font metadata, bundled Adobe CMaps and standard
+    substitute fonts. Matching installed font programs can supply stripped
+    metadata after their outlines have been verified against the subset.
+    Standard encryption revisions above 4 are unsupported.
+    Fonts without recoverable mappings emit U+FFFD.
     """
     if adapter is None:
         return _native.parse_pdf(pdf, prepare(rules), rules is not None)

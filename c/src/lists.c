@@ -147,7 +147,7 @@ int ds_lists(Document *d, Vec *lines) {
         Line line = all[i], *dest;
         if (line.list && !(after_table && line.list->lines[0].list_kind == 2)) {
             for (j = 0; j < line.list->n; j++) {
-                dest = ds_push(&d->arena, &out, sizeof(Line));
+                dest = ds_push_uninit(&d->arena, &out, sizeof(Line));
                 if (!dest)
                     return 0;
                 *dest = line.list->lines[j];
@@ -173,7 +173,7 @@ int ds_lists(Document *d, Vec *lines) {
                 line.list_indent = first->run.has_indent ? first->run.indent : 0;
             }
         }
-        dest = ds_push(&d->arena, &out, sizeof(Line));
+        dest = ds_push_uninit(&d->arena, &out, sizeof(Line));
         if (!dest)
             return 0;
         *dest = line;
@@ -225,7 +225,7 @@ static int append_continuations(Document *d, Row *item, const Row *rows, size_t 
             return 0;
         *text = source->text;
         for (j = 0; j < source->nitems; j++) {
-            Item *run = ds_push(&d->arena, &items, sizeof(Item));
+            Item *run = ds_push_uninit(&d->arena, &items, sizeof(Item));
             if (!run)
                 return 0;
             *run = source->items[j];
@@ -310,7 +310,7 @@ int ds_list_blocks(Document *d) {
                     return 0;
                 *cell = item->text;
                 for (k = 0; k < item->nitems; k++) {
-                    Item *run = ds_push(&d->arena, &items, sizeof(Item));
+                    Item *run = ds_push_uninit(&d->arena, &items, sizeof(Item));
                     if (!run)
                         return 0;
                     *run = item->items[k];

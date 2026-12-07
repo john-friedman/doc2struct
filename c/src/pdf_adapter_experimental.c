@@ -1,7 +1,7 @@
 #include "pdf.h"
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 /* Page-local text and vector-rule geometry. A fragment retains its glyph slice;
  * cells group fragments independently of PDF text objects and style changes.
@@ -14,7 +14,7 @@ typedef struct {
     unsigned numeric, prefix, suffix, leader;
     uint32_t last;
     size_t characters;
-    unsigned bold, unit;
+    unsigned bold, unit, date;
 } Cell;
 typedef struct {
     size_t first, end;
@@ -27,35 +27,12 @@ typedef struct {
     double left[MAX_COLUMNS], right[MAX_COLUMNS], boundary[MAX_COLUMNS + 1];
     unsigned numeric_column[MAX_COLUMNS];
     double font;
-    int numeric, numeric_first, sidebar, tiered_header;
+    int numeric, numeric_first, sidebar, tiered_header, date_grid;
 } Grid;
 typedef struct { size_t col, span; } Placement;
 typedef struct { size_t first, body, end; Grid grid; const double *bands; size_t nbands; } TableRegion;
 typedef struct { size_t cell, row, line; Placement placement; size_t rowspan; } PlacedCell;
 
-static int by_y(const void *a, const void *b) {
-    const Fragment *x=a, *y=b;
-    if (x->y != y->y) return x->y < y->y ? -1 : 1;
-    if (x->left != y->left) return x->left < y->left ? -1 : 1;
-    return (x->first > y->first) - (x->first < y->first);
-}
-static int by_x(const void *a, const void *b) {
-    const Fragment *x=a, *y=b;
-    if (x->left != y->left) return x->left < y->left ? -1 : 1;
-    return (x->first > y->first) - (x->first < y->first);
-}
-static double gap(const Glyph *a, const Glyph *b) {
-    if (a->dx > .9) return b->left-a->right;
-    if (a->dx < -.9) return a->left-b->right;
-    if (a->dy > .9) return b->top-a->bottom;
-    return a->top-b->bottom;
-}
-static int same_line(const Glyph *a, const Glyph *b) {
-    double dx=b->x-a->x, dy=b->y-a->y;
-    return a->dx*b->dx+a->dy*b->dy > .98 &&
-           fabs(dx*a->dy-dy*a->dx) <= .3*fmin(a->font,b->font) &&
-           dx*a->dx+dy*a->dy > -.5*a->font;
-}
 static Cell fragment_cell(const Glyph *g, const Fragment *f, size_t index) {
     Cell c={index,index+1,f->left,f->right,f->font,f->right,0,0,0,0};
     size_t i, digits=0, dashes=0, marks=0, other=0, prefixes=0, suffixes=0;
@@ -93,11 +70,43 @@ static size_t numeric_count(const Cell *c, PhysicalRow r) {
     for (i=r.first+1;i<r.end;i++) n+=c[i].numeric!=0;
     return n;
 }
+static int date_cell(const Glyph *g,const Fragment *f,Cell *cell) {
+    static const char *const months[]={"january","february","march","april","may","june","july","august","september","october","november","december"};
+    char text[32];size_t glyph[32],i,j,n=0,letters=0,at;unsigned day=0,year=0,k;
+    if(cell->characters<7 || cell->characters>25 ||
+       !((g[f[cell->first].first].unicode>='A'&&g[f[cell->first].first].unicode<='Z') ||
+         (g[f[cell->first].first].unicode>='a'&&g[f[cell->first].first].unicode<='z')) ||
+       !((cell->last>='0'&&cell->last<='9') || cell->last=='*'))return 0;
+    for(i=cell->first;i<cell->end;i++)for(j=f[i].first;j<f[i].end;j++) {
+        uint32_t cp=g[j].unicode;if(cp==' ' || cp==160)continue;
+        if(cp>127 || n==sizeof(text))return 0;
+        text[n]=(char)(cp>='A'&&cp<='Z'?cp+32:cp);glyph[n++]=j;
+    }
+    while(letters<n && text[letters]>='a' && text[letters]<='z')letters++;
+    for(k=0;k<12;k++) {
+        size_t length=strlen(months[k]);
+        if((letters==length || letters==3) && !memcmp(text,months[k],letters))break;
+    }
+    if(k==12)return 0;at=letters;
+    for(i=0;at<n && text[at]>='0' && text[at]<='9' && i<2;i++)day=day*10+text[at++]-'0';
+    if(!i || !day || day>31 || at==n || text[at++]!=',')return 0;
+    for(i=0;i<4 && at<n && text[at]>='0' && text[at]<='9';i++)year=year*10+text[at++]-'0';
+    if(i!=4 || year<1800 || year>2199)return 0;j=at;
+    while(at<n && text[at]=='*')at++;
+    if(at!=n || n-j>3)return 0;
+    cell->date=cell->numeric=1;cell->value_right=g[glyph[j-1]].right;return 1;
+}
+static int footnote_cell(const Glyph *g,const Fragment *f,Cell cell) {
+    size_t i,j;if(!cell.characters || cell.characters>3)return 0;
+    for(i=cell.first;i<cell.end;i++)for(j=f[i].first;j<f[i].end;j++)if(g[j].unicode!='*')return 0;
+    return 1;
+}
 static void make_grid(Grid *grid, const Cell *c, PhysicalRow row) {
     size_t i, used=1;
     grid->font=row.font;
     grid->sidebar=0;
     grid->tiered_header=0;
+    grid->date_grid=c[row.first].date!=0;
     grid->numeric=numeric_count(c,row)!=0;
     grid->numeric_first=c[row.first].numeric!=0;
     grid->left[0]=c[row.first].left;
@@ -110,6 +119,7 @@ static void make_grid(Grid *grid, const Cell *c, PhysicalRow row) {
             if (used==1 && c[i].leader) grid->right[0]=c[i].right;
             continue;
         }
+        grid->date_grid&=c[i].date!=0;
         grid->left[used]=c[i].left;
         grid->right[used]=c[i].numeric?c[i].value_right:c[i].right;
         grid->numeric_column[used]=c[i].numeric;
@@ -127,10 +137,10 @@ static size_t anchor(const Grid *grid, Cell cell, double *distance) {
     size_t col, best=0;
     *distance=1e30;
     for (col=0;col<grid->count;col++) {
-        double d=cell.numeric && col ? fabs(cell.value_right-grid->right[col]) :
-                 fmin(fabs(cell.left-grid->left[col]),fabs(cell.right-grid->right[col]));
+        double d=cell.numeric && (col || grid->numeric_first) ? fabs(cell.value_right-grid->right[col]) :
+                 pdf_min(fabs(cell.left-grid->left[col]),fabs(cell.right-grid->right[col]));
         if (!grid->numeric)
-            d=fmin(d,fabs((cell.left+cell.right-grid->left[col]-grid->right[col])*.5));
+            d=pdf_min(d,fabs((cell.left+cell.right-grid->left[col]-grid->right[col])*.5));
         if (d<*distance) { *distance=d; best=col; }
     }
     return best;
@@ -142,7 +152,7 @@ static int supports(const Grid *grid, const Cell *c, PhysicalRow row) {
     for (i=row.first;i<row.end;i++) {
         double distance;
         size_t col=anchor(grid,c[i],&distance);
-        if (distance>.7*fmax(grid->font,row.font)) continue;
+        if (distance>.7*pdf_max(grid->font,row.font)) continue;
         if (!(occupied & (UINT64_C(1)<<col))) {
             occupied|=UINT64_C(1)<<col;
             matches++;
@@ -152,7 +162,7 @@ static int supports(const Grid *grid, const Cell *c, PhysicalRow row) {
     return matches>=2 && (grid->numeric ? data>0 : grid->count>=3);
 }
 static int nearby(PhysicalRow a, PhysicalRow b) {
-    return b.y-a.y>0 && b.y-a.y<=4.5*fmax(a.font,b.font);
+    return b.y-a.y>0 && b.y-a.y<=4.5*pdf_max(a.font,b.font);
 }
 static int inside(const Grid *grid, const Cell *c, PhysicalRow row, int header) {
     size_t i;
@@ -175,6 +185,25 @@ static int inside(const Grid *grid, const Cell *c, PhysicalRow row, int header) 
         if (!header && row.end-row.first==1 && !c[i].numeric && grid->numeric_column[col]) return 0;
     }
     return 1;
+}
+
+static int body_row(const Grid *grid,const Cell *cells,PhysicalRow row) {
+    Cell label=cells[row.first];
+    /* Numeric value anchors establish the body even when its labels are
+     * indented. Centered year headings occupy value columns instead. */
+    return supports(grid,cells,row) && (label.left+label.right)*.5<grid->boundary[1];
+}
+static size_t body_labels(const Grid *grid,const Cell *cells,const PhysicalRow *rows,size_t body,size_t first) {
+    while(body>first) {
+        PhysicalRow before=rows[body-1],after=rows[body];Cell label=cells[before.first],next=cells[after.first];
+        if(before.end-before.first!=1 || label.right>grid->boundary[1] || label.characters>60 ||
+           before.font<.9*grid->font || before.font>1.2*grid->font || !nearby(before,after))break;
+        if(label.bold) { if(label.characters<50)body--;break; }
+        if(next.bold || label.last==':' || label.last=='.' || label.last==';' ||
+           after.y-before.y>1.5*grid->font || fabs(label.left-next.left)>.5*grid->font)break;
+        body--;
+    }
+    return body;
 }
 
 /* The body supplies the column anchors. Headers may be sparse or centered and
@@ -223,16 +252,10 @@ static int find_table(const Cell *c, const PhysicalRow *r, size_t n, size_t star
         if (!inside(grid,c,r[j],1)) return 0;
     *first_body=best;
     for (j=start;j<=best;j++)
-        if (supports(grid,c,r[j]) && fabs(c[r[j].first].left-grid->left[0])<grid->font) {
+        if (body_row(grid,c,r[j])) {
             *first_body=j; break;
         }
-    while (*first_body>start) {
-        PhysicalRow before=r[*first_body-1];
-        Cell head=c[before.first];
-        if (before.end-before.first!=1 || !head.bold || fabs(head.left-grid->left[0])>grid->font ||
-            before.font<.9*grid->font || before.font>1.2*grid->font) break;
-        (*first_body)--;
-    }
+    *first_body=body_labels(grid,c,r,*first_body,start);
     *end=best+1;
     for (j=best+1;j<n && nearby(r[j-1],r[j]);j++) {
         size_t k;
@@ -253,7 +276,7 @@ static Placement place(const Grid *grid, Cell c, int header) {
     Placement p={0,1};
     double distance, center=(c.left+c.right)*.5;
     size_t col=anchor(grid,c,&distance), last;
-    if (distance<=.7*fmax(grid->font,c.font) && !header) { p.col=col; return p; }
+    if (distance<=.7*pdf_max(grid->font,c.font) && !header) { p.col=col; return p; }
     while (p.col+1<grid->count && center>grid->boundary[p.col+1]) p.col++;
     if (!header) return p;
     last=p.col;
@@ -291,7 +314,15 @@ static Placement header_place(const doc2struct_pdf_page *page,const Grid *grid,
             }
         }
     }
-    if (!cell.numeric || cell.characters!=4) return result;
+    if(cell.numeric && cell.characters==4) {
+        /* Centered years can start left of a right-aligned value's gutter. */
+        double distance=1e30;size_t column=0;
+        for(k=1;k<grid->count;k++) {
+            double delta=fabs((cell.left+cell.right-grid->left[k]-grid->right[k])*.5);
+            if(delta<distance) { distance=delta;column=k; }
+        }
+        if(distance<2*grid->font)result=(Placement){column,1};
+    }
     for (i=0;i<page->rule_count;i++) {
         const doc2struct_pdf_rule *rule=page->rules+i;
         size_t first=SIZE_MAX,last=0,headings=0;
@@ -306,7 +337,7 @@ static Placement header_place(const doc2struct_pdf_page *page,const Grid *grid,
                 if (first==SIZE_MAX) first=k;
                 last=k;
             }
-        if (first==SIZE_MAX || first==last) continue;
+        if (first==SIZE_MAX) continue;
         result=(Placement){first,last-first+1}; nearest=dy;
     }
     return result;
@@ -368,13 +399,16 @@ static int emit_table(PdfLayout *layout, const doc2struct_pdf_page *page,
                 continuation=!spans && !previous_header_span;
                 if(grid->tiered_header && i+1==body && r[i].end-r[i].first==1 &&
                    c[r[i].first].left<grid->boundary[1] && c[r[i].first].bold)continuation=0;
-            } else if (i>body && r[i].y-r[i-1].y<1.7*fmax(r[i].font,r[i-1].font)) {
+            } else if (i>body && r[i].y-r[i-1].y<1.7*pdf_max(r[i].font,r[i-1].font)) {
                 size_t col=place(grid,c[r[i].first],0).col;
                 const Cell *before=column_cell(grid,c,r[i-1],col),*current=c+r[i].first;
                 double edge=grid->boundary[col+1],width=edge-grid->left[col];
                 uint32_t last=page->glyphs[f[c[r[i-1].end-1].end-1].end-1].unicode;
                 if (before && !grid->numeric_column[col]) {
                     if (values && !row_has_values && before->right>edge-.3*width && last!=':') continuation=1;
+                    else if(values && !row_has_values && !before->bold && !current->bold &&
+                        r[i-1].end-r[i-1].first==1 && before->characters<=60 &&
+                        fabs(current->left-before->left)<=.5*grid->font && last!=':' && last!='.' && last!=';')continuation=1;
                     else if (!values && before->right>edge-.3*width && current->left>=before->left-.5*grid->font &&
                         !(page->glyphs[f[current->first].first].flags&BOLD) && last!=':') continuation=1;
                 }
@@ -383,7 +417,7 @@ static int emit_table(PdfLayout *layout, const doc2struct_pdf_page *page,
                 if (!grid->numeric && !values && col==0 && row_has_values &&
                     place(grid,c[r[i-1].first],0).col>0) continuation=1;
                 if (grid->numeric_first && col>0 && row_has_values) continuation=1;
-                if(grid->tiered_header && values && !row_has_values && before && before->bold &&
+                if(grid->numeric && !row_has_values && before && before->bold && !current->bold &&
                    r[i-1].end-r[i-1].first==1 && before->characters<50)continuation=0;
             }
             if (nbands && !grid->numeric && same_band) continuation=1;
@@ -393,6 +427,10 @@ static int emit_table(PdfLayout *layout, const doc2struct_pdf_page *page,
         }
         row_has_values|=values;
         for (j=r[i].first;j<r[i].end;j++) {
+            if(i==first && grid->date_grid && !c[j].date && c[j].right<grid->boundary[0]) {
+                if(!emit_cell(layout,page,f,c[j],0,0,(Placement){0,1},0))return 0;
+                layout->block++;continue;
+            }
             Placement p=header?header_place(page,grid,c,r[i],c[j]):place(grid,c[j],0);
             /* Accounting-style currency symbols can be far from the value.
              * Their neighboring value supplies the column, not the symbol's x. */
@@ -491,7 +529,7 @@ static int ruled_regions(Arena *scratch,const doc2struct_pdf_page *page,
         for (first_group=0;first_group<count;) {
             size_t last_group=first_group+1,first=0,end=0,q,best=SIZE_MAX,quality=0,body;
             Grid grid;
-            while (last_group<count && ys[last_group]-ys[last_group-1]<=fmax(40,4*median_gap)) last_group++;
+            while (last_group<count && ys[last_group]-ys[last_group-1]<=pdf_max(40,4*median_gap)) last_group++;
             if (last_group-first_group<3) { first_group=last_group; continue; }
             while (first<n && rows[first].y<ys[first_group]-.5) first++;
             end=first;
@@ -516,7 +554,7 @@ static int ruled_regions(Arena *scratch,const doc2struct_pdf_page *page,
                 double side_left=1e30,side_right=0;
                 for (t=first;t<end;t++) for (u=rows[t].first;u<rows[t].end;u++)
                     if (!cells[u].numeric && cells[u].left<grid.left[0]-2*grid.font && cells[u].right<grid.left[0]-grid.font) {
-                        side_count++; side_left=fmin(side_left,cells[u].left); side_right=fmax(side_right,cells[u].right);
+                        side_count++; side_left=pdf_min(side_left,cells[u].left); side_right=pdf_max(side_right,cells[u].right);
                     }
                 if (side_count>=4 && grid.count<MAX_COLUMNS) {
                     size_t kept=1;
@@ -535,7 +573,7 @@ static int ruled_regions(Arena *scratch,const doc2struct_pdf_page *page,
                         grid.boundary[t]=!grid.numeric_column[t-1] && grid.numeric_column[t]?grid.left[t]-.5*grid.font:(grid.right[t-1]+grid.left[t])*.5;
                     grid.boundary[grid.count]=grid.right[grid.count-1]+grid.font;
                 }
-                grid.left[0]=fmin(grid.left[0],h[i].left);
+                grid.left[0]=pdf_min(grid.left[0],h[i].left);
                 grid.boundary[0]=grid.left[0]-grid.font;
                 while (grid.numeric && first && (!grid.sidebar || rows[first-1].end-rows[first-1].first>=2) && nearby(rows[first-1],rows[first]) &&
                        (inside(&grid,cells,rows[first-1],1) ||
@@ -545,11 +583,8 @@ static int ruled_regions(Arena *scratch,const doc2struct_pdf_page *page,
                 while (end<n && nearby(rows[end-1],rows[end]) && supports(&grid,cells,rows[end])) end++;
                 body=best;
                 for (q=first;q<=best;q++)
-                    if (supports(&grid,cells,rows[q]) &&
-                        (grid.sidebar?column_cell(&grid,cells,rows[q],1)!=NULL:fabs(cells[rows[q].first].left-grid.left[0])<grid.font)) { body=q; break; }
-                while (body>first && rows[body-1].end-rows[body-1].first==1 &&
-                       cells[rows[body-1].first].bold && fabs(cells[rows[body-1].first].left-grid.left[0])<grid.font &&
-                       rows[body-1].font>=.9*grid.font && rows[body-1].font<=1.2*grid.font) body--;
+                    if (grid.sidebar?(supports(&grid,cells,rows[q]) && column_cell(&grid,cells,rows[q],1)!=NULL):body_row(&grid,cells,rows[q])) { body=q; break; }
+                body=body_labels(&grid,cells,rows,body,first);
                 while (grid.numeric && !grid.sidebar && first && original-first<LOOKAHEAD && nearby(rows[first-1],rows[first]) &&
                        inside(&grid,cells,rows[first-1],1) && !supports(&grid,cells,rows[first-1])) first--;
                 region=ds_push(scratch,regions,sizeof(*region)); if (!region) return 0;
@@ -566,6 +601,42 @@ static int ruled_regions(Arena *scratch,const doc2struct_pdf_page *page,
             if (!kept || r[i].first>=r[kept-1].end) r[kept++]=r[i];
         regions->n=kept;
     }
+    return 1;
+}
+
+static int date_regions(Arena *scratch,const Cell *cells,const PhysicalRow *rows,size_t count,Vec *regions) {
+    size_t i,j,k;
+    /* Repeated aligned dates provide stronger row evidence than decorative
+     * rules or changing month lengths. Keep the complete schedule together. */
+    for(i=0;i<count;) {
+        size_t columns=rows[i].end-rows[i].first,end=i;Grid grid;
+        if(columns<2 || columns>MAX_COLUMNS) { i++;continue; }
+        for(j=rows[i].first;j<rows[i].end && cells[j].date;j++);
+        if(j!=rows[i].end) { i++;continue; }
+        make_grid(&grid,cells,rows[i]);
+        while(end<count && rows[end].end-rows[end].first==columns &&
+              (end==i || nearby(rows[end-1],rows[end]))) {
+            for(j=0;j<columns;j++)if(!cells[rows[end].first+j].date ||
+                fabs(cells[rows[end].first+j].value_right-grid.right[j])>grid.font)break;
+            if(j!=columns)break;end++;
+        }
+        if(end-i>=3) {
+            TableRegion *tables=regions->p,*stored;size_t kept=0,first=i;
+            if(i && nearby(rows[i-1],rows[i]) && rows[i-1].end-rows[i-1].first>=columns) {
+                size_t dates=rows[i-1].end-columns;
+                for(j=rows[i-1].first;j<dates;j++)if(cells[j].date || cells[j].right>=grid.boundary[0])break;
+                if(j==dates) {
+                    for(j=0;j<columns;j++)if(!cells[dates+j].date || fabs(cells[dates+j].value_right-grid.right[j])>grid.font)break;
+                    if(j==columns)first=i-1;
+                }
+            }
+            for(k=0;k<regions->n;k++)if(tables[k].end<=first || tables[k].first>=end)tables[kept++]=tables[k];
+            regions->n=kept;stored=ds_push(scratch,regions,sizeof(*stored));if(!stored)return 0;
+            *stored=(TableRegion){first,first,end,grid};
+        }
+        i=end>i?end:i+1;
+    }
+    if(regions->n>1)qsort(regions->p,regions->n,sizeof(TableRegion),by_region);
     return 1;
 }
 
@@ -624,6 +695,40 @@ static int compatible_header(const Glyph *g,const Fragment *f,const Cell *c,cons
     return years>=3;
 }
 
+static int value_column_headings(const Grid *grid,const Cell *cells,PhysicalRow row) {
+    size_t i,k,matches=0;uint64_t occupied=0;
+    if(!grid->numeric || grid->count<3 || row.end-row.first<2 || !inside(grid,cells,row,1))return 0;
+    for(i=row.first;i<row.end;i++) {
+        const Cell *cell=cells+i;double center=(cell->left+cell->right)*.5,best=1e30;size_t column=0;
+        if(cell->characters>40)return 0;
+        for(k=1;k<grid->count;k++) {
+            double distance=fabs(center-(grid->left[k]+grid->right[k])*.5);
+            if(distance<best) { best=distance;column=k; }
+        }
+        if(best>2*grid->font || (occupied&(UINT64_C(1)<<column)))return 0;
+        occupied|=UINT64_C(1)<<column;matches++;
+    }
+    return matches>=2;
+}
+
+static void extend_table_header(const Glyph *g,const Fragment *f,const Cell *c,const PhysicalRow *r,
+                                TableRegion *table,size_t lower) {
+    Grid *grid=&table->grid;size_t start=table->first,first=start,h,k,distinct=0;uint64_t columns=0;
+    while(first>lower && start-first<LOOKAHEAD && nearby(r[first-1],r[first]) && !supports(grid,c,r[first-1])) {
+        PhysicalRow before=r[first-1];Cell head=c[before.first];
+        if(before.end-before.first==1 && head.left<grid->boundary[1] && g[f[head.first].first].unicode!='(') {
+            /* A label-column section row may separate centered headings from
+             * the first values. Cross it only with independent column evidence. */
+            if(!inside(grid,c,before,0) || first<=lower+1 || !nearby(r[first-2],before) || !value_column_headings(grid,c,r[first-2]))break;
+        } else if(!inside(grid,c,before,1))break;
+        first--;
+    }
+    if(first==start)return;
+    for(h=first;h<table->body;h++)for(k=r[h].first;k<r[h].end;k++)columns|=UINT64_C(1)<<place(grid,c[k],1).col;
+    for(;columns;columns>>=1)distinct+=columns&1;
+    if(distinct>=2)table->first=first;
+}
+
 static int layout_experimental(void *context, const doc2struct_pdf_page *page, int depth) {
     PdfLayout *layout=context;
     Arena *scratch=&layout->scratch;
@@ -661,9 +766,9 @@ static int layout_experimental(void *context, const doc2struct_pdf_page *page, i
                 left.rules=partition_rules; right.rules=partition_rules+page->rule_count;
                 for (i=0;i<page->rule_count;i++) {
                     doc2struct_pdf_rule rule=page->rules[i];
-                    if (rule.left<cut) { rule.right=fmin(rule.right,cut); partition_rules[left.rule_count++]=rule; }
+                    if (rule.left<cut) { rule.right=pdf_min(rule.right,cut); partition_rules[left.rule_count++]=rule; }
                     rule=page->rules[i];
-                    if (rule.right>cut) { rule.left=fmax(rule.left,cut)-cut; rule.right-=cut; partition_rules[page->rule_count+right.rule_count++]=rule; }
+                    if (rule.right>cut) { rule.left=pdf_max(rule.left,cut)-cut; rule.right-=cut; partition_rules[page->rule_count+right.rule_count++]=rule; }
                 }
             }
             ok=layout_experimental(context,&left,depth+1);
@@ -675,33 +780,20 @@ static int layout_experimental(void *context, const doc2struct_pdf_page *page, i
             free(partition_rules); free(partition); return ok;
         }
     }
-    while (i<page->count) {
-        size_t start=i++;
-        Fragment *part=ds_push(scratch,&fragments,sizeof(*part));
-        if (!part) goto done;
-        *part=(Fragment){start,i,g[start].left,g[start].right,g[start].y,g[start].font,
-                         g[start].dx>.98 && fabs(g[start].dy)<.1};
-        while (i<page->count && same_line(g+i-1,g+i) &&
-               !g[i].space_before &&
-               fabs(g[i].font-g[i-1].font)<.1 &&
-               gap(g+i-1,g+i)<.55*fmax(g[i-1].font,g[i].font)) {
-            part->left=fmin(part->left,g[i].left); part->right=fmax(part->right,g[i].right);
-            part->end=++i;
-        }
-    }
+    if(!pdf_build_fragments(scratch,page,&fragments,1))goto done;
     f=fragments.p;
-    if (fragments.n>1) qsort(f,fragments.n,sizeof(*f),by_y);
+    if (fragments.n>1) qsort(f,fragments.n,sizeof(*f),pdf_fragment_by_y);
     for (i=0;i<fragments.n;) {
         size_t start=i++, first=cells.n;
         PhysicalRow *row;
         double baseline=f[start].y, row_font=f[start].font;
         while (i<fragments.n && f[start].horizontal && f[i].horizontal &&
                fabs(f[i].y-baseline)<.55*((layout->rules && layout->rules->pdf.region_layout &&
-                   fmax(row_font,f[i].font)>2*fmin(row_font,f[i].font))?fmin(row_font,f[i].font):fmax(row_font,f[i].font))) {
+                   pdf_max(row_font,f[i].font)>2*pdf_min(row_font,f[i].font))?pdf_min(row_font,f[i].font):pdf_max(row_font,f[i].font))) {
             if (f[i].font>row_font && (!(layout->rules && layout->rules->pdf.region_layout) || f[i].font<=2*row_font)) { row_font=f[i].font; baseline=f[i].y; }
             i++;
         }
-        if (i-start>1) qsort(f+start,i-start,sizeof(*f),by_x);
+        if (i-start>1) qsort(f+start,i-start,sizeof(*f),pdf_fragment_by_x);
         for (j=start;j<i;j++) {
             Cell current=fragment_cell(g,f+j,j), *last=cells.n>first?(Cell *)cells.p+cells.n-1:NULL;
             double distance=last?current.left-last->right:1e30;
@@ -716,7 +808,7 @@ static int layout_experimental(void *context, const doc2struct_pdf_page *page, i
                  (last->numeric && current.suffix && distance<row_font) ||
                  (annotation && distance<row_font));
             if (merge) {
-                last->end=current.end; last->right=fmax(last->right,current.right);
+                last->end=current.end; last->right=pdf_max(last->right,current.right);
                 if (!annotation && !unit) last->value_right=current.value_right;
                 last->last=current.last; last->characters+=current.characters; last->bold&=current.bold;
                 if (!annotation) last->numeric=(last->numeric || last->prefix) && (current.numeric || current.suffix || unit);
@@ -727,12 +819,23 @@ static int layout_experimental(void *context, const doc2struct_pdf_page *page, i
                 *stored=current;
             }
         }
+        {
+            size_t end=cells.n,kept=first,k;Cell *values=cells.p;
+            for(k=first;k<end;k++) {
+                Cell current=values[k];date_cell(g,f,&current);
+                if(kept>first && values[kept-1].date && current.left-values[kept-1].right<4*row_font && footnote_cell(g,f,current)) {
+                    Cell *last=values+kept-1;last->end=current.end;last->right=pdf_max(last->right,current.right);last->characters+=current.characters;
+                } else values[kept++]=current;
+            }
+            cells.n=kept;
+        }
         row=ds_push(scratch,&rows,sizeof(*row));
         if (!row) goto done;
         *row=(PhysicalRow){first,cells.n,baseline,row_font};
     }
     c=cells.p; r=rows.p;
     if (!ruled_regions(scratch,page,c,r,rows.n,&forced,layout->region_width>0?layout->region_width:page->width)) goto done;
+    if (!date_regions(scratch,c,r,rows.n,&forced))goto done;
     /* Detect complete regions before emitting text. This permits recovery of
      * wrapped headers above a body without increasing the body search window. */
     for (i=0;i<rows.n;i++) {
@@ -745,32 +848,17 @@ static int layout_experimental(void *context, const doc2struct_pdf_page *page, i
             *table=*next; i=next->end-1; region++; continue;
         }
         if (find_table(c,r,rows.n,i,&grid,&body,&end,layout->rules && layout->rules->pdf.region_layout)) {
-            size_t first=i, lower=regions.n?((TableRegion *)regions.p)[regions.n-1].end:0;
             TableRegion *table;
             if (next && end>next->first) continue;
-            while (first>lower && i-first<LOOKAHEAD && nearby(r[first-1],r[first]) &&
-                   inside(&grid,c,r[first-1],1) && !supports(&grid,c,r[first-1])) {
-                PhysicalRow before=r[first-1];
-                Cell head=c[before.first];
-                if (before.end-before.first==1 && head.left<grid.boundary[1] &&
-                    g[f[head.first].first].unicode!='(') break;
-                first--;
-            }
-            if (first<i) {
-                uint64_t columns=0;
-                size_t h,k,distinct=0;
-                for (h=first;h<body;h++)
-                    for (k=r[h].first;k<r[h].end;k++) columns|=UINT64_C(1)<<place(&grid,c[k],1).col;
-                for (;columns;columns>>=1) distinct+=columns&1;
-                /* A lone trailing word from an unrecovered header is weak
-                 * evidence. Leave it as text rather than inventing a header. */
-                if (distinct<2) first=i;
-            }
             table=ds_push(scratch,&regions,sizeof(*table));
             if (!table) goto done;
-            *table=(TableRegion){first,body,end,grid};
+            *table=(TableRegion){i,body,end,grid};
             i=end-1;
         }
+    }
+    for(i=0;i<regions.n;i++) {
+        TableRegion *tables=regions.p;
+        extend_table_header(g,f,c,r,tables+i,i?tables[i-1].end:0);
     }
     if(layout->rules && layout->rules->pdf.region_layout && regions.n>1) {
         TableRegion *tables=regions.p;size_t kept=0;
@@ -783,7 +871,7 @@ static int layout_experimental(void *context, const doc2struct_pdf_page *page, i
     }
     region=0;
     if (!regions.n) {
-        ds_arena_free(scratch); scratch->pool=&layout->pool;
+        ds_arena_free(scratch);
         return ds_pdf_layout(context,page);
     }
     for (i=0;i<rows.n;) {
@@ -812,7 +900,7 @@ done:
     if (!ok && !layout->document->arena.error[0])
         snprintf(layout->document->arena.error,sizeof(layout->document->arena.error),"%s",
                  scratch->error[0]?scratch->error:"experimental PDF layout failed");
-    ds_arena_free(scratch); scratch->pool=&layout->pool;
+    ds_arena_free(scratch);
     return ok;
 }
 #include "pdf_regions.h"

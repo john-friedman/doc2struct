@@ -8,7 +8,7 @@
           "clip_to_page": true,
           "detect_decorations": true,
           "layout": "regions",
-          "font_recovery": "glyphs"
+          "font_recovery": "metadata"
         }
       },
       "text": {

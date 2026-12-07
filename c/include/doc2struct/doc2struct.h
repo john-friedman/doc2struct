@@ -116,13 +116,11 @@ size_t doc2struct_parser_cached_bytes(const doc2struct_parser *);
  * come from the compiled rules' adapters section. */
 doc2struct_document *doc2struct_parse(doc2struct_parser *, doc2struct_string input,
                                     const doc2struct_rules *, doc2struct_error *error);
-/* Required doc2struct PDFium bridge runtime (ABI 2). Pass an absolute UTF-8
- * path to a private copy, not a library initialized by another wrapper. Initialization
- * is idempotent for that path; the engine lives until process exit. PDFium calls
- * are serialized internally; layout/standardization do not hold its lock. */
-int doc2struct_pdfium_init(const char *library_path, doc2struct_error *error);
 /* Embedded text only (no OCR). Input bytes need only live until return.
- * Password-protected documents requiring a password are unsupported.
+ * Native PDF decoding requires no runtime initialization. Empty-password
+ * Standard encryption revisions 2 through 4 are supported. Documents requiring
+ * passwords are unsupported. Adobe predefined CMaps are bundled; external
+ * CMap resource files are not required or loaded.
  * Results use the same rows/runs as HTML. */
 doc2struct_document *doc2struct_parse_pdf(doc2struct_parser *, doc2struct_string input,
                                         const doc2struct_rules *, doc2struct_error *error);
@@ -131,7 +129,7 @@ doc2struct_document *doc2struct_pdf_instructions(doc2struct_parser *, doc2struct
 /* Opt-in layout selection; NULL follows rules.adapters.pdf.layout, while
  * "pdf_adapter" explicitly selects the original layout.
  * "pdf_adapter_experimental" uses text and vector rules to reconstruct tables
- * and matches vector glyphs when embedded font Unicode maps are missing.
+ * with exact embedded font metadata recovery for missing Unicode maps.
  * Both adapters produce the same standardized output schema. */
 doc2struct_document *doc2struct_parse_pdf_with_adapter(doc2struct_parser *, doc2struct_string input,
         const doc2struct_rules *, const char *adapter, doc2struct_error *error);
@@ -178,7 +176,7 @@ doc2struct_document *doc2struct_parse_partialsgml(doc2struct_parser *, doc2struc
                                                 const doc2struct_rules *, doc2struct_error *error);
 /* Page geometry is in points, with a top-left origin after page rotation.
  * Page views are borrowed and valid only during the callback. Returning zero
- * cancels extraction. Callbacks run outside the engine lock. */
+ * cancels extraction. Independent calls share no mutable extraction state. */
 typedef struct {
     uint32_t unicode;
     unsigned flags; /* DOC2STRUCT_BOLD/ITALIC/UNDERLINE/STRIKETHROUGH */

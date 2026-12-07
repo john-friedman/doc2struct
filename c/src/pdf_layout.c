@@ -8,38 +8,19 @@ typedef doc2struct_pdf_glyph Glyph;
 typedef PdfFragment Fragment;
 typedef struct { size_t first, end; double y, font; } PdfRow;
 
-static int by_y(const void *a, const void *b) {
-    const Fragment *x=a, *y=b;
-    if(x->y != y->y) return x->y < y->y ? -1 : 1;
-    if(x->left != y->left) return x->left < y->left ? -1 : 1;
-    return x->first < y->first ? -1 : x->first != y->first;
-}
-static int by_x(const void *a, const void *b) {
-    const Fragment *x=a, *y=b;
-    if(x->left != y->left) return x->left < y->left ? -1 : 1;
-    return x->first < y->first ? -1 : x->first != y->first;
-}
-static double gap(const Glyph *a, const Glyph *b) {
-    if(a->dx > .9) return b->left-a->right;
-    if(a->dx < -.9) return a->left-b->right;
-    if(a->dy > .9) return b->top-a->bottom;
-    return a->top-b->bottom;
-}
-static int same_line(const Glyph *a, const Glyph *b) {
-    double dx=b->x-a->x, dy=b->y-a->y;
-    return a->dx*b->dx+a->dy*b->dy > .98 &&
-           fabs(dx*a->dy-dy*a->dx) <= .3*fmin(a->font,b->font) &&
-           dx*a->dx+dy*a->dy > -.5*a->font;
-}
-static size_t utf8(char *out, uint32_t cp) {
-    if(cp < 128) { out[0]=(char)cp; return 1; }
-    if(cp < 2048) { out[0]=(char)(192|(cp>>6)); out[1]=(char)(128|(cp&63)); return 2; }
-    if(cp < 65536) {
-        out[0]=(char)(224|(cp>>12)); out[1]=(char)(128|((cp>>6)&63));
-        out[2]=(char)(128|(cp&63)); return 3;
-    }
-    out[0]=(char)(240|(cp>>18)); out[1]=(char)(128|((cp>>12)&63));
-    out[2]=(char)(128|((cp>>6)&63)); out[3]=(char)(128|(cp&63)); return 4;
+/* Both storage representations end here. Layout supplies text/cell geometry;
+ * instruction attributes and the shared-flow boundary have one definition. */
+static int emit_run(PdfLayout *layout,Run *run,double left) {
+    Document *d=layout->document;Run *stored;
+    run->block=layout->block;run->line=layout->line;run->soft_break=layout->soft_break;
+    if(ds_upper(run->text))run->flags|=ALL_CAPS;
+    if(ds_proper(run->text))run->flags|=PROPER_CASE;
+    run->font=run->font*4/3;run->has_font=1;
+    run->indent=pdf_max(0,left)*4/3;run->has_indent=1;
+    run->logical_cell=run->in_table && layout->logical_cells;
+    if(layout->stream)return ds_flow_run(d,run);
+    stored=ds_push_uninit(&d->arena,&d->runs,sizeof(*stored));if(!stored)return 0;
+    *stored=*run;return 1;
 }
 
 /* A fragment owns a contiguous slice of the page's glyph array. No per-character
@@ -51,7 +32,7 @@ int ds_pdf_emit(PdfLayout *layout, const doc2struct_pdf_page *page, PdfFragment 
     size_t i=f.first;
     while(i<f.end) {
         size_t start=i, end=i+1, used=0, j;
-        Run run={0}, *stored;
+        Run run={0};
         char *text;
         while(end<f.end && g[end].flags==g[start].flags && fabs(g[end].font-g[start].font)<.1) end++;
         if(end-start>(SIZE_MAX-2)/5) return 0;
@@ -59,37 +40,24 @@ int ds_pdf_emit(PdfLayout *layout, const doc2struct_pdf_page *page, PdfFragment 
         if(!text) return 0;
         if(start==f.first && leading_space) text[used++]=' ';
         for(j=start;j<end;j++) {
-            if(j>f.first && (g[j].space_before || gap(g+j-1,g+j)>.3*fmin(g[j-1].font,g[j].font))) text[used++]=' ';
-            used+=utf8(text+used,g[j].unicode);
+            if(j>f.first && (g[j].space_before || pdf_glyph_gap(g+j-1,g+j)>.3*pdf_min(g[j-1].font,g[j].font))) text[used++]=' ';
+            used+=pdf_utf8((unsigned char *)text+used,g[j].unicode);
         }
         text[used]=0;
-        run.text=(Str){text,used}; run.block=layout->block; run.line=layout->line;
-        run.flags=g[start].flags;
-        run.soft_break=layout->soft_break;
-        if(ds_upper(run.text)) run.flags|=ALL_CAPS;
-        if(ds_proper(run.text)) run.flags|=PROPER_CASE;
-        run.font=g[start].font*4/3; run.has_font=1;
-        run.indent=fmax(0,f.left)*4/3; run.has_indent=1;
+        run.text=(Str){text,used};run.flags=g[start].flags;run.font=g[start].font;
         run.in_table=table; run.row=row; run.col=col; run.rowspan=rowspan; run.colspan=colspan;
-        run.logical_cell=table && layout->logical_cells;
         if(layout->rules && (layout->rules->pdf.region_layout || layout->rules->pdf.clip_to_page || layout->rules->pdf.detect_decorations)) {
             run.has_bbox=1; run.page=page->index;
             run.bbox[0]=g[start].left; run.bbox[1]=g[start].top;
             run.bbox[2]=g[start].right; run.bbox[3]=g[start].bottom;
             for(j=start+1;j<end;j++) {
-                run.bbox[0]=fmin(run.bbox[0],g[j].left); run.bbox[1]=fmin(run.bbox[1],g[j].top);
-                run.bbox[2]=fmax(run.bbox[2],g[j].right); run.bbox[3]=fmax(run.bbox[3],g[j].bottom);
+                run.bbox[0]=pdf_min(run.bbox[0],g[j].left); run.bbox[1]=pdf_min(run.bbox[1],g[j].top);
+                run.bbox[2]=pdf_max(run.bbox[2],g[j].right); run.bbox[3]=pdf_max(run.bbox[3],g[j].bottom);
             }
             run.bbox[0]+=layout->origin_x;run.bbox[2]+=layout->origin_x;
             for(j=0;j<4;j++) run.bbox[j]*=4.0/3;
         }
-        if(layout->stream) {
-            if(!ds_flow_run(d,&run)) return 0;
-        } else {
-            stored=ds_push(&d->arena,&d->runs,sizeof(Run));
-            if(!stored) return 0;
-            *stored=run;
-        }
+        if(!emit_run(layout,&run,f.left))return 0;
         i=end;
     }
     return 1;
@@ -115,42 +83,53 @@ static int aligned(const Fragment *f, PdfRow a, PdfRow b) {
     for(i=0;i<n;i++) {
         const Fragment *x=f+a.first+i, *y=f+b.first+i;
         if(!x->horizontal || !y->horizontal ||
-           fmin(fabs(x->left-y->left),fabs(x->right-y->right))>fmax(a.font,b.font)) return 0;
+           pdf_min(fabs(x->left-y->left),fabs(x->right-y->right))>pdf_max(a.font,b.font)) return 0;
     }
     return 1;
 }
 
-int ds_pdf_layout(void *context, const doc2struct_pdf_page *page) {
-    PdfLayout *layout=context;
-    Arena *scratch=&layout->scratch;
-    const Glyph *g=page->glyphs;
-    Vec fragments={0}, rows={0};
-    Fragment *f;
-    PdfRow *r;
-    size_t i=0, j, k, previous=SIZE_MAX;
-    int ok=0;
-    while(i<page->count) {
-        size_t start=i++;
-        Fragment *part=ds_push(scratch,&fragments,sizeof(*part));
-        if(!part) goto done;
-        *part=(Fragment){start,i,g[start].left,g[start].right,g[start].y,g[start].font,
-                         g[start].dx>.98 && fabs(g[start].dy)<.1};
-        while(i<page->count && same_line(g+i-1,g+i) &&
-              gap(g+i-1,g+i)<1.5*fmax(g[i-1].font,g[i].font)) {
-            part->left=fmin(part->left,g[i].left); part->right=fmax(part->right,g[i].right);
-            part->end=++i;
+/* Synthetic inter-character spaces do not participate in the original
+ * numeric-cell predicate, which examines retained non-space characters only. */
+static int numeric_text(PdfTextPage *page,Fragment fragment) {
+    PdfTextSpan span=((PdfTextSpan *)page->spans.p)[fragment.first];PdfTextRun *runs=page->runs.p;size_t i,j;int digits=0;
+    for(i=span.first;i<span.end;i++) {
+        const unsigned char *text=(const unsigned char *)page->text.p+runs[i].first;size_t n=runs[i].end-runs[i].first;
+        for(j=0;j<n;j++) {
+            unsigned c=text[j];
+            if(c>='0' && c<='9') digits=1;
+            else if(c==' ' || c=='$' || c==',' || c=='.' || c=='(' || c==')' || c=='-' || c=='%') continue;
+            else if(c==0xe2 && n-j>=3 && text[j+1]==0x80 && text[j+2]==0x94) j+=2;
+            else return 0;
         }
     }
-    f=fragments.p;
-    if(fragments.n>1) qsort(f,fragments.n,sizeof(*f),by_y);
-    for(i=0;i<fragments.n;) {
+    return digits;
+}
+static int emit_fragment(PdfLayout *layout,const doc2struct_pdf_page *page,PdfTextPage *text_page,Fragment f,
+                         int table,size_t row,size_t col,int leading_space) {
+    PdfTextSpan *span;PdfTextRun *runs;size_t i;
+    if(!text_page) return emit(layout,page,f,table,row,col,leading_space);
+    span=(PdfTextSpan *)text_page->spans.p+f.first;runs=text_page->runs.p;
+    for(i=span->first;i<span->end;i++) {
+        PdfTextRun *part=runs+i;Run run={0};int prefix=i==span->first && leading_space;
+        run.text=(Str){(char *)text_page->text.p+part->first-prefix,part->end-part->first+prefix};
+        run.flags=part->flags;run.font=part->font;
+        run.in_table=table;run.row=row;run.col=col;run.rowspan=run.colspan=1;
+        if(!emit_run(layout,&run,f.left))return 0;
+    }
+    return 1;
+}
+static int layout_fragments(PdfLayout *layout,const doc2struct_pdf_page *page,Fragment *f,size_t count,PdfTextPage *text_page) {
+    Arena *scratch=&layout->scratch;const Glyph *g=page->glyphs;Vec rows={0};PdfRow *r;
+    size_t i,j,k,previous=SIZE_MAX;int ok=0;
+    if(count>1) qsort(f,count,sizeof(*f),pdf_fragment_by_y);
+    for(i=0;i<count;) {
         size_t start=i++;
-        PdfRow *row=ds_push(scratch,&rows,sizeof(*row));
+        PdfRow *row=ds_push_uninit(scratch,&rows,sizeof(*row));
         if(!row) goto done;
-        while(i<fragments.n && f[start].horizontal && f[i].horizontal &&
-              fabs(f[i].y-f[start].y)<.35*fmin(f[start].font,f[i].font)) i++;
+        while(i<count && f[start].horizontal && f[i].horizontal &&
+              fabs(f[i].y-f[start].y)<.35*pdf_min(f[start].font,f[i].font)) i++;
         *row=(PdfRow){start,i,f[start].y,f[start].font};
-        if(i-start>1) qsort(f+start,i-start,sizeof(*f),by_x);
+        if(i-start>1) qsort(f+start,i-start,sizeof(*f),pdf_fragment_by_x);
         /* Adjacent objects (including style changes) are one cell, not columns.
          * Leave their fragments separate so glyph order and styling survive. */
     }
@@ -162,12 +141,12 @@ int ds_pdf_layout(void *context, const doc2struct_pdf_page *page) {
             if(f[j].left-f[j-1].right<1.5*r[i].font) separated=0;
         if(separated) {
             while(end<rows.n && aligned(f,r[i],r[end]) &&
-                  r[end].y-r[end-1].y<2.2*fmax(r[end].font,r[end-1].font)) end++;
+                  r[end].y-r[end-1].y<2.2*pdf_max(r[end].font,r[end-1].font)) end++;
             /* Require repeated aligned rows and numeric evidence. This avoids
              * interpreting two newspaper-style text columns as a table. */
             if(end-i>=2) {
                 for(j=i;j<end;j++) for(k=1;k<columns;k++)
-                    if(numeric(g,f[r[j].first+k])) table=1;
+                    if((text_page?numeric_text(text_page,f[r[j].first+k]):numeric(g,f[r[j].first+k]))) table=1;
             }
         }
         layout->soft_break=0;
@@ -182,7 +161,7 @@ int ds_pdf_layout(void *context, const doc2struct_pdf_page *page) {
             previous=SIZE_MAX;
             for(j=i;j<end;j++) {
                 for(k=0;k<columns;k++)
-                    if(!emit(layout,page,f[r[j].first+k],1,j-i,k,0)) goto done;
+                    if(!emit_fragment(layout,page,text_page,f[r[j].first+k],1,j-i,k,0)) goto done;
                 layout->line++;
             }
             layout->block++;
@@ -191,14 +170,14 @@ int ds_pdf_layout(void *context, const doc2struct_pdf_page *page) {
             previous=SIZE_MAX;
             /* A sustained gutter without numeric cells: read each column down. */
             for(k=0;k<columns;k++) for(j=i;j<end;j++) {
-                if(!emit(layout,page,f[r[j].first+k],0,0,0,0)) goto done;
+                if(!emit_fragment(layout,page,text_page,f[r[j].first+k],0,0,0,0)) goto done;
                 layout->block++; layout->line++;
             }
             i=end;
         } else {
             for(j=r[i].first;j<r[i].end;j++) {
-                int space=j>r[i].first && (g[f[j].first].space_before || f[j].left-f[j-1].right>.3*r[i].font);
-                if(!emit(layout,page,f[j],0,0,0,space)) goto done;
+                int space=j>r[i].first && ((text_page?((PdfTextSpan *)text_page->spans.p)[f[j].first].space:g[f[j].first].space_before) || f[j].left-f[j-1].right>.3*r[i].font);
+                if(!emit_fragment(layout,page,text_page,f[j],0,0,0,space)) goto done;
             }
             previous=i;
             layout->block++; layout->line++; i++;
@@ -210,6 +189,16 @@ done:
         snprintf(layout->document->arena.error,sizeof(layout->document->arena.error),"%s",
                  scratch->error[0]?scratch->error:"PDF layout failed");
     ds_arena_free(scratch);
-    scratch->pool=&layout->pool;
     return ok;
+}
+
+int ds_pdf_layout(void *context, const doc2struct_pdf_page *page) {
+    PdfLayout *layout=context;
+    Arena *scratch=&layout->scratch;
+    Vec fragments={0};
+    if(!pdf_build_fragments(scratch,page,&fragments,0))return 0;
+    return layout_fragments(layout,page,fragments.p,fragments.n,NULL);
+}
+int ds_pdf_layout_text(PdfLayout *layout,const doc2struct_pdf_page *page,PdfTextPage *text_page) {
+    return layout_fragments(layout,page,text_page->fragments.p,text_page->fragments.n,text_page);
 }

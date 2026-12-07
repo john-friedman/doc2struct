@@ -1,0 +1,46 @@
+Standard-font CFF data only.
+Source: https://github.com/chromium/pdfium/tree/a84323421e94f484faca52dd9d027934eba42ab8/core/fxge/fontdata/chromefontdata
+Original code copyright 2014 Foxit Software Inc.
+
+// Copyright 2014 The PDFium Authors
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+Font program SHA-256 checksums:
+Fixed b6c8fe53f134b8b6d4578cd2d544df4cee9624c4efa8d51a560fb40ea296101b
+FixedBold f1b7159702973f54fc86254ea38bcf3712b2a736eb3a0995751e9f4bb45ad603
+FixedItalic 5007faf8320fa1fcc08b8894b356ad976f60b992ba29ee5272578bbdebaf3876
+FixedBoldItalic 8a000945843bd31add06aee63bf9fd41b7578b4f3242a4b7cd46349ad9d24d4d
+Sans a02339e95d20db14cbdfc1c6baf359cd36a091d5434925c3a4040f60e1a1af9e
+SansBold 7bdfa36de1d5757dcfaf8b8a4be95c6e41c40fa70dbed9d78bf979a7b9959054
+SansItalic 7751cbefeda351708dae8c4a88db043411bc39ab2ae2097685da845d4d16f307
+SansBoldItalic 555ce45924338e2e4b32821910221ce85da691fd59a9723c4c971a7c5627fc8b
+Serif 4f57d2b9d884af8f907bf22df6019b52d86cbf6214fdbd02b1ae05472a543f35
+SerifBold 0bdf4b04e964139818d51eda03d566ba999fc3ba2421b1c6c51f9dc969022e80
+SerifItalic 610ae0687198045c4db5d1a6650fd5e92536631706382eb8b72e38df578d0ae9
+SerifBoldItalic a406cac82583bf98175cb62c87ed5e95c45fbb34eece63a10b0a13e793cb2e10
+Symbol 47967d055530e7357088a08403115425643ec2cdfd6201ba8af0fbd7116c1539
+Dingbats 845c752392b6c914fb989c75a08b7792b88f542d2499042ef2889f8c814a16ed

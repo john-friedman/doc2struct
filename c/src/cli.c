@@ -5,55 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
-#else
-#include <unistd.h>
-#endif
-
-/* Release bundles keep the private PDF engine beside this executable. Resolve
- * the executable itself so invoking it through PATH works from any directory. */
-static int init_pdfium(doc2struct_error *error) {
-    const char *override=getenv("DOC2STRUCT_PDFIUM_LIBRARY");
-    char path[32768],*last,*other;
-    size_t length;
-    if(override&&*override)return doc2struct_pdfium_init(override,error);
-#ifdef _WIN32
-    wchar_t wide[32768];
-    DWORD n=GetModuleFileNameW(NULL,wide,32768);
-    if(!n||n>=32768||!WideCharToMultiByte(CP_UTF8,0,wide,-1,path,sizeof(path),NULL,NULL))goto failed;
-#elif defined(__APPLE__)
-    uint32_t n=sizeof(path);
-    if(_NSGetExecutablePath(path,&n))goto failed;
-    char resolved[32768];
-    if(!realpath(path,resolved))goto failed;
-    strcpy(path,resolved);
-#else
-    ssize_t n=readlink("/proc/self/exe",path,sizeof(path)-1);
-    if(n<0||(size_t)n>=sizeof(path)-1)goto failed;
-    path[n]=0;
-#endif
-    last=strrchr(path,'/');other=strrchr(path,'\\');
-    if(other&&(!last||other>last))last=other;
-    if(!last)goto failed;
-    last[1]=0;length=strlen(path);
-#ifdef _WIN32
-    const char *library="doc2struct_pdfium.dll";
-#elif defined(__APPLE__)
-    const char *library="doc2struct_pdfium.dylib";
-#else
-    const char *library="doc2struct_pdfium.so";
-#endif
-    if(length+strlen(library)>=sizeof(path))goto failed;
-    strcpy(path+length,library);
-    return doc2struct_pdfium_init(path,error);
-failed:
-    snprintf(error->message,sizeof(error->message),"Cannot locate bundled PDFium; set DOC2STRUCT_PDFIUM_LIBRARY to its full path");
-    return 0;
-}
-
 static char *read_file(const char *name,size_t *size) {
     FILE *f=fopen(name,"rb");long n;char *p;
     if(!f)return NULL;
@@ -80,7 +31,6 @@ int main(int argc,char **argv) {
     if(!rules)goto failed;
     parser=doc2struct_parser_new(DOC2STRUCT_DEFAULT_CACHE_SIZE,&error);if(!parser)goto failed;
     if(n>=5&&!memcmp(input,"%PDF-",5)) {
-        if(!init_pdfium(&error))goto failed;
         document=doc2struct_parse_pdf(parser,(doc2struct_string){input,n},rules,&error);
     } else document=doc2struct_parse(parser,(doc2struct_string){input,n},rules,&error);
     if(!document)goto failed;

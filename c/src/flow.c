@@ -414,7 +414,7 @@ static int finish_block(Flow *flow) {
         }
     }
     if (line.nitems || line.matrix.nr) {
-        out = ds_push(&d->arena, &d->lines, sizeof(Line));
+        out = ds_push_uninit(&d->arena, &d->lines, sizeof(Line));
         if (!out)
             return 0;
         *out = line;
