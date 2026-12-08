@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
+include(c/cmake/Deployment.cmake)
 project(doc2struct LANGUAGES C)
 option(DOC2STRUCT_BUILD_PYTHON "Build the Python extension" OFF)
 option(DOC2STRUCT_ENABLE_IPO "Enable supported Release link-time optimization" ${DOC2STRUCT_BUILD_PYTHON})

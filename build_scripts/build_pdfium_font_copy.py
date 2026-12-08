@@ -200,6 +200,10 @@ def main():
     replace(SOURCE/'BUILD.gn','component("pdfium") {','shared_library("pdfium") {')
     build_gn=SOURCE/'BUILD.gn'
     replace(build_gn,'  output_name = "pdfium"','  output_name = "doc2struct_fonts"')
+    # Non-component GN builds otherwise give dylibs a working-directory ID.
+    # Clients must resolve this library through their package-relative rpath.
+    replace(build_gn,'  if (is_mac) {\n    frameworks = [',
+        '  if (is_mac) {\n    ldflags = [ "-Wl,-install_name,@rpath/libdoc2struct_fonts.dylib" ]\n    frameworks = [')
     replace(SOURCE/'BUILD.gn','config("pdfium_public_config") {\n  defines = []',
         'config("pdfium_public_config") {\n  defines = [ "FPDF_SHARED_LIBRARY" ]')
     replace(SOURCE/'public/fpdfview.h','#if defined(COMPONENT_BUILD)\n',

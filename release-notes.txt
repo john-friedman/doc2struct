@@ -12,6 +12,8 @@ build-tree copy for CMake applications.
 
 Source builds fetch pinned backend dependencies and need Git, Python and a C++
 toolchain. DOC2STRUCT_FONT_RUNTIME_DIR can supply a verified prebuilt backend.
+It accepts either the backend build directory or the root of an unpacked
+official CLI/SDK archive, so source installs can reuse the shipped library.
 The pinned Linux toolchain runs on x86-64; ARM64 releases are cross-compiled.
 Native ARM64 source builds should supply that prebuilt backend.
 
@@ -24,6 +26,8 @@ characters, control codes or text that is valid Unicode but unreadable. Scanned
 documents without extractable text need OCR outside this package. The ARS audit
 retains ten empty outputs and one table-mode parse failure shared with the prior
 build. Character counts alone do not measure complete text or layout accuracy.
+PDFs that do not embed their fonts can also vary in spacing, grouping and
+reading order across systems as different substitute fonts are available.
 
 Performance figures are corpus-dependent. Benchmark results exclude input reads
 and JSON serialization; the historical README samples are not all identical to
