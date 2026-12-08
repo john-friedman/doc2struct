@@ -14,6 +14,23 @@ static FontLabel p_binding_declared(PFont *font,unsigned code) {
     label.scalar=p_utf16(mapping->text,&at);
     if(at!=mapping->text.n) { label.scalar=0;label.text=mapping->text; }return label;
 }
+/* Microsoft symbol charmaps use U+F000 + the legacy character position.
+ * A ToUnicode entry can retain that font-specific value after subsetting
+ * removed the original charmap. Interpret it with the embedded face's named
+ * encoding. An available symbol charmap must agree with the selected glyph. */
+static FontLabel p_binding_private(PFont *font,size_t gid,uint32_t scalar) {
+    FontFace *face;int family,base;unsigned code;uint32_t unicode=0;
+    if(!font->program || scalar<0xf000 || scalar>0xf0ff)return (FontLabel){0};
+    face=&font->program->face;code=scalar&255;
+    if(face->symbol.data && font_face_symbol_gid(face,code)!=gid)return (FontLabel){0};
+    family=font_legacy_symbol_family(face->name);
+    if(family>=0)unicode=font_legacy_symbol_encodings[family][code];
+    else {
+        base=p_basefont_index(face->name,0);
+        if(base==12 || base==13)unicode=p_metrics[p_encoding_glyphs[base==12?3:4][code]].unicode;
+    }
+    return (FontLabel){unicode,{0}};
+}
 static uint32_t p_binding_mac_code(uint32_t cp) {
     unsigned i;for(i=0;i<256;i++)if(p_metrics[p_encoding_glyphs[1][i]].unicode==cp)return i;return 0;
 }

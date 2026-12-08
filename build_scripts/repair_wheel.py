@@ -9,7 +9,8 @@ import sys
 def repair(wheel, destination):
     destination.mkdir(parents=True, exist_ok=True)
     if sys.platform == 'win32':
-        command = ['delvewheel', 'repair', '--include', 'vcruntime140.dll', '--no-mangle-all']
+        command = ['delvewheel', 'repair', '--include', 'vcruntime140.dll',
+                   '--ignore-existing', '--analyze-existing', '--no-mangle-all']
     elif sys.platform == 'darwin':
         command = ['delocate-wheel', '--require-archs', platform.machine()]
     else:

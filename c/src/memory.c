@@ -69,6 +69,14 @@ void *ds_alloc(Arena *a, size_t n) {
         memset(p, 0, n);
     return p;
 }
+size_t ds_arena_capacity(const Arena *a) {
+    const Block *b;size_t bytes=0;
+    for(b=a->blocks;b;b=b->next) {
+        if(b->cap>SIZE_MAX-sizeof(Block)-bytes)return SIZE_MAX;
+        bytes+=sizeof(Block)+b->cap;
+    }
+    return bytes;
+}
 void ds_arena_free(Arena *a) {
     Block *b = a->blocks;
     while (b) {

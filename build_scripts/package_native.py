@@ -43,7 +43,8 @@ Run the standalone parser from any directory:
   bin/doc2struct_parse input.html SEC:10-K
   bin/doc2struct_parse input.pdf
 
-Output is JSON on stdout. PDF parsing is built into the executable.
+Output is JSON on stdout. The PDF font library is bundled beside the executable;
+keep these files together when relocating the CLI.
 The CLI currently accepts HTML and PDF. The C/Python APIs also accept text and
 partial SGML; callers choose the input syntax explicitly.
 
@@ -60,7 +61,15 @@ Configure your CMake project with -DCMAKE_PREFIX_PATH=/path/to/unpacked/sdk:
   find_package(doc2struct CONFIG REQUIRED)
   target_link_libraries(your_app PRIVATE doc2struct::doc2struct)
 
-PDF parsing needs no external engine or runtime initialization.
+PDF parsing needs no runtime initialization. The bundled font shared library
+must accompany applications using PDF support. For CMake consumers, copy it
+beside your target with:
+
+  doc2struct_copy_font_runtime(your_app)
+
+Keep that library with your executable when deploying the application.
+Building doc2struct from source also needs Python, Git and the pinned backend's
+C++ toolchain unless DOC2STRUCT_FONT_RUNTIME_DIR supplies a prebuilt runtime.
 '''
             (stage / 'USAGE.txt').write_text(usage, encoding='utf-8')
             archive_format = 'zip' if args.platform.startswith('win') else 'gztar'

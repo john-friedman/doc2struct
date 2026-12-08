@@ -1,8 +1,8 @@
-"""Copy and build pinned PDFium/FreeType font code for the parity candidate.
+"""Build the pinned PDFium/FreeType font backend used by release artifacts.
 
 Run: python build_scripts/build_pdfium_font_copy.py --fetch
 The adapter calls actual CPDF_Font classes. Supporting dependencies stay intact
-until output parity is established. The normal parser build is unchanged.
+while the C parser owns document interpretation, layout and standardization.
 """
 import argparse
 import ctypes
@@ -23,6 +23,14 @@ HERE=ROOT/'c/vendor/pdfium_font'
 SOURCE=ROOT/'build/upstream-font-copy/pdfium'
 PDFIUM_REVISION='d5960c8270a7d06203316c2d6f0ba606547fdb07'
 DEPOT_REVISION='3218cfc968b246bf2498fd13f707851a0b1cd408'
+
+
+def inputs_sha256():
+    digest=hashlib.sha256(Path(__file__).read_bytes())
+    for name in ('bridge.cpp','bridge.h','font_type3_metrics.h','text_mode.h',
+                 'text_extraction.patch','sources.json'):
+        digest.update(name.encode());digest.update((HERE/name).read_bytes())
+    return digest.hexdigest()
 
 
 def vendor_sources():
@@ -128,15 +136,16 @@ def runtime_key():
     return ('macos' if sys.platform=='darwin' else 'linux')+'_'+arch
 
 
-def bundle(binary, args, key, *, cross=False):
+def bundle(binary, args, key, *, cross=False, output_dir=None):
     if not cross:
         dll=ctypes.CDLL(str(binary.resolve()))
         dll.DS_FONT_BridgeVersion.restype=ctypes.c_uint
         if dll.DS_FONT_BridgeVersion()!=BRIDGE_ABI:
             raise RuntimeError('Unexpected PDFium bridge ABI')
-    target=ROOT/'build/upstream-font-copy/runtime'/key
+    target=output_dir or ROOT/'build/upstream-font-copy/runtime'/key
     target.mkdir(parents=True,exist_ok=True)
-    shutil.copy2(binary,target/('doc2struct_fonts'+binary.suffix))
+    name='doc2struct_fonts.dll' if key.startswith('win_') else 'libdoc2struct_fonts'+binary.suffix
+    shutil.copy2(binary,target/name)
     notices=target/'licenses'
     notices.mkdir(exist_ok=True)
     shutil.copy2(SOURCE/'LICENSE',notices/'pdfium.txt')
@@ -155,7 +164,7 @@ def bundle(binary, args, key, *, cross=False):
     metadata=dict(origin='doc2struct',major=149,minor=0,build=7825,patch=0,
         revision=PDFIUM_REVISION,bridge_abi=BRIDGE_ABI,platform=key,
         text_patch_sha256=hashlib.sha256((HERE/'text_extraction.patch').read_bytes()).hexdigest(),
-        sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),gn_args=args)
+        sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),gn_args=args,inputs_sha256=inputs_sha256())
     (target/'version.json').write_text(json.dumps(metadata,indent=2)+'\n')
     print('Bundled '+str(target),flush=True)
 
@@ -164,6 +173,7 @@ def main():
     global SOURCE
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source',type=Path,default=SOURCE)
+    parser.add_argument('--output-dir',type=Path,help='Bundle the library, provenance and notices here')
     parser.add_argument('--fetch',action='store_true')
     parser.add_argument('--target-cpu',choices=('x64','arm64'),help='Linux target; ARM is cross-compiled with the pinned Debian sysroot')
     parser.add_argument('--jobs',type=int,default=4)
@@ -178,7 +188,9 @@ def main():
     if revision!=PDFIUM_REVISION: raise RuntimeError('Unexpected PDFium source revision: '+revision)
     vendor_sources()
     patch_text_extraction()
-    replace(SOURCE/'.gn','script_executable = "python3"','script_executable = "'+Path(sys.executable).as_posix()+'"')
+    gn=SOURCE/'.gn'
+    gn.write_text(re.sub(r'^script_executable\s*=.*$',
+        lambda m:'script_executable = "'+Path(sys.executable).as_posix()+'"',gn.read_text(),flags=re.M))
     for name in ['bridge.cpp','bridge.h','font_type3_metrics.h']:
         contents=(HERE/name).read_text()
         target=SOURCE/'fpdfsdk'/name
@@ -186,6 +198,10 @@ def main():
     replace(SOURCE/'fpdfsdk/BUILD.gn','source_set("fpdfsdk") {\n  sources = [',
         'source_set("fpdfsdk") {\n  sources = [\n    "bridge.cpp",\n    "bridge.h",')
     replace(SOURCE/'BUILD.gn','component("pdfium") {','shared_library("pdfium") {')
+    build_gn=SOURCE/'BUILD.gn'
+    build_gn.write_text(build_gn.read_text().replace(
+        'shared_library("pdfium") {\n  output_name = "doc2struct_fonts"\n','shared_library("pdfium") {\n'))
+    replace(build_gn,'  output_name = "pdfium"','  output_name = "doc2struct_fonts"')
     replace(SOURCE/'BUILD.gn','config("pdfium_public_config") {\n  defines = []',
         'config("pdfium_public_config") {\n  defines = [ "FPDF_SHARED_LIBRARY" ]')
     replace(SOURCE/'public/fpdfview.h','#if defined(COMPONENT_BUILD)\n',
@@ -260,8 +276,8 @@ compute_build_timestamp = "//build/doc2struct_timestamp.py"
     subprocess.run([sys.executable,'build/util/lastchange.py','-o','build/util/LASTCHANGE'],cwd=SOURCE,env=env,check=True)
     subprocess.run([str(SOURCE/f'buildtools/{host}/gn{suffix}'),'gen',output],cwd=SOURCE,env=env,check=True)
     subprocess.run([str(SOURCE/f'third_party/ninja/ninja{suffix}'),'-C',output,'pdfium','-j',str(options.jobs)],cwd=SOURCE,env=env,check=True)
-    library='pdfium.dll' if sys.platform=='win32' else 'libpdfium.dylib' if sys.platform=='darwin' else 'libpdfium.so'
-    bundle(destination/library,args,key,cross=cross)
+    library='doc2struct_fonts.dll' if sys.platform=='win32' else 'libdoc2struct_fonts.dylib' if sys.platform=='darwin' else 'libdoc2struct_fonts.so'
+    bundle(destination/library,args,key,cross=cross,output_dir=options.output_dir)
 
 
 if __name__=='__main__': main()

@@ -7,6 +7,7 @@ python/_native_source/
 *.egg-info/
 build/
 dist/
+c/vendor/pdfium_font/runtime/
 .venv/
 venv/
 .pytest_cache/

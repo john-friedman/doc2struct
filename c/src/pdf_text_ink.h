@@ -119,6 +119,7 @@ static int p_text_ink_span(PPage *page,const PState *state,const PShow *show,PMa
     if(possible>4096)possible=4096;
     if(!possible)return 1;
     if(!p_text_reserve(sink,possible*5+4))return p_error(page->doc,"out of memory building PDF text runs");
+    while(codes->cap-codes->n<possible)if(!ds_vec_grow(&page->arena,codes,sizeof(uint32_t)))return p_error(page->doc,"out of memory caching PDF text-show codes");
     {
         char *out=(char *)sink->text.p+sink->text.n;size_t used=0;
         while(n<possible) {
@@ -154,7 +155,7 @@ static int p_text_ink_span(PPage *page,const PState *state,const PShow *show,PMa
             x=0.0+matrix.e;y=0.0+matrix.f;bounds=p_ink_bounds(entry->ink_box,matrix.e,matrix.f);
             left=p_ink_bounds_left(bounds);right=p_ink_bounds_right(bounds);
             if(y!=prev_y || !(x-rightmost>=threshold) || !(left-prev_right<1.5*show->ink.font))break;
-            stored=ds_push_uninit(&page->arena,codes,sizeof(*stored));if(!stored)return p_error(page->doc,"out of memory caching PDF text-show codes");*stored=code;
+            stored=(uint32_t *)codes->p+codes->n++;*stored=code;
             if(boundary || left-prev_right>.3*show->ink.font)out[used++]=' ';
             memcpy(out+used,&entry->utf8,4);used+=tag;last_space=boundary;pending=0;spacing->previous=1;spacing->adjustment=0;
             if(!n)span_bounds=bounds;else p_ink_bounds_merge(&span_bounds,bounds);
@@ -325,8 +326,9 @@ static int p_text_ink_sequence(PPage *page,PFrame *frame,PTextSource *source) {
         run.codes=codes->p;
         if(checkpoint)for(i=0;i<page->ink_nrun;i++)if(p_ink_same_run(&run,page->ink_runs+i)) { whole_duplicate=1;break; }
         if(whole_duplicate)p_ink_restore(page,&saved);
-        if(page->ink_nrun==5) { memmove(page->ink_runs,page->ink_runs+1,4*sizeof(run));page->ink_nrun--; }
-        page->ink_runs[page->ink_nrun++]=run;
+        page->ink_runs[page->ink_runhead]=run;
+        if(page->ink_nrun<5)page->ink_nrun++;
+        if(++page->ink_runhead==5)page->ink_runhead=0;
         if(++page->ink_codehead==6)page->ink_codehead=0;
     }
     frame->text.tm=tm;frame->pending_space=space;return 1;

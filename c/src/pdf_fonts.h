@@ -23,6 +23,7 @@ typedef struct {
 } PCMap;
 typedef struct { Str text; uint32_t cid; } PMapping;
 typedef struct PFontProgram PFontProgram;
+typedef struct PFontReferenceCache PFontReferenceCache;
 struct PFontProgram {
     FontFace face;
     Str family;
@@ -32,6 +33,9 @@ struct PFontProgram {
     int indexed,external;
     PFontProgram *system_face;
     int system_ready,system_gids;
+    FontLabel *system_labels;
+    int system_order;
+    PFontReferenceCache *reference_cache;
 };
 typedef struct { unsigned code;Str name; } PFontName;
 typedef struct {
@@ -47,6 +51,7 @@ typedef struct {
 enum {
     P_UNICODE_UNRESOLVED, P_UNICODE_DECLARED, P_UNICODE_ENCODING,
     P_UNICODE_PROGRAM, P_UNICODE_REFERENCE, P_UNICODE_LAYER,
+    P_UNICODE_SHAPE,
     P_UNICODE_PRIVATE=7
 };
 static int p_unicode_authoritative(unsigned source) {
@@ -91,6 +96,7 @@ typedef struct PFont {
     double ink_key[7];unsigned ink_generation;
     PInkGeometry ink_geometry;
     PValue **upstream_procedures;
+    unsigned upstream_verify;
 #endif
     PCMap cmap,encoding;
     uint32_t simple[256];
@@ -123,7 +129,7 @@ typedef struct PFont {
     unsigned text_generation;
     PValue *descriptor;
     PFontProgram *program;
-    int metadata_ready;
+    int metadata_ready,labels_indexed;
     int substitute,symbol_family;
     Vec unknown_names;
     PType3Glyph *type3_glyphs;
@@ -140,6 +146,7 @@ static inline PFont *p_upstream_cache(PFont *font) {
 #endif
 static uint32_t p_utf16(Str,size_t *);
 static PType3Glyph *p_type3_info(PDoc *,PFont *,uint32_t);
+static void p_type3_resources(PDoc *,PFont *,PValue *);
 static unsigned p_font_code_bytes(const PFont *font,uint32_t code) {
     size_t i;if(font->fixed_bytes)return font->fixed_bytes;
     for(i=0;i<font->encoding.nspaces;i++)if(code>=font->encoding.spaces[i].low && code<=font->encoding.spaces[i].high)return font->encoding.spaces[i].bytes;
@@ -417,18 +424,22 @@ static PValue *p_optional_font_object(PDoc *d,PValue *value,Str *stream) {
 #include "pdf_upstream_fonts.h"
 #endif
 static double p_width(PFont *,uint32_t,uint32_t);
-static PFont *p_font(PDoc *d,PValue *dict) {
+static PFont *p_font_read(PDoc *d,PValue *dict,Map *cache,int upstream) {
     unsigned char key[sizeof(dict)];Str lookup;PFont *f;PValue *base,*desc,*widths,*subtype,*fd;size_t i,first;int standard=-1;
     dict=p_resolve(d,dict);if(!dict || dict->kind!=P_DICT) { p_error(d,"missing PDF font resource");return NULL; }
     memcpy(key,&dict,sizeof(dict));lookup=(Str){(char *)key,sizeof(key)};
-    f=ds_map_get(&d->fonts,lookup);if(f) return f;
+    f=ds_map_get(cache,lookup);if(f) return f;
     f=ds_alloc(&d->arena,sizeof(*f));if(!f) { p_error(d,"out of memory reading font");return NULL; }
     lookup=p_keep(d,key,sizeof(key));if(!lookup.p)return NULL;
     f->dict=dict;f->substitute=-1;f->default_width=500;f->space_width=250;f->ascent=800;f->descent=-200;f->default_vy=880;f->default_vadvance=-1000;f->descriptor_flags=32;
 #ifdef DS_UPSTREAM_FONTS
-    if(!p_upstream_bind(d,f))return NULL;
-    if(!ds_map_put(&d->arena,&d->fonts,lookup,f)) { p_error(d,"out of memory caching copied upstream font");return NULL; }
-    return f;
+    if(upstream) {
+        if(!p_upstream_bind(d,f))return NULL;
+        if(!ds_map_put(&d->arena,cache,lookup,f)) { p_error(d,"out of memory caching copied upstream font");return NULL; }
+        return f;
+    }
+#else
+    (void)upstream;
 #endif
     base=p_field(d,dict,"BaseFont");subtype=p_field(d,dict,"Subtype");
     if(base && base->kind==P_NAME) {
@@ -529,9 +540,15 @@ static PFont *p_font(PDoc *d,PValue *dict) {
     f->descriptor=desc;
     if(f->composite && (p_get(desc,"FontFile2") || (!f->cmap.unicode.n &&
         (p_get(desc,"FontFile") || p_get(desc,"FontFile3")))) && !p_font_metadata(d,f,desc)) return NULL;
-    if(!d->failed && !ds_map_put(&d->arena,&d->fonts,lookup,f))p_error(d,"out of memory caching PDF font");
+    if(!d->failed && !ds_map_put(&d->arena,cache,lookup,f))p_error(d,"out of memory caching PDF font");
     return d->failed?NULL:f;
 }
+static PFont *p_font(PDoc *d,PValue *dict) { return p_font_read(d,dict,&d->fonts,1); }
+#ifdef DS_UPSTREAM_FONTS
+/* Recovery reads encodings and embedded outlines independently. Its metadata
+ * must never alter the backend's glyph selection, advances, or ink metrics. */
+static PFont *p_font_recovery(PDoc *d,PValue *dict) { return p_font_read(d,dict,&d->recovery_fonts,0); }
+#endif
 static unsigned p_font_code(PFont *f,Str text,uint32_t *code) {
     /* CPDF_Font::GetNextChar is exactly one unsigned byte for simple fonts.
      * Composite fonts retain the upstream CMap decoder and its code spaces. */

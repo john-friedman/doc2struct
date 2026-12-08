@@ -70,15 +70,35 @@ static int p_reconcile_layers(PPage *p) {
         }
         first=end;if(!nt || !nr || nt>4096 || nr>4096 || nt>1048576/nr)continue;
         qsort(targets,nt,sizeof(*targets),p_layer_x_compare);qsort(references,nr,sizeof(*references),p_layer_x_compare);
+        /* Equal-length layers with zero-cost ordered pairs already attain
+         * the DP's lower bound. Every gap costs .06, so the same full diagonal
+         * is its unique optimum; there is no alignment matrix to construct. */
+        if(nt==nr) {
+            for(t=0;t<nt;t++)if(p_layer_cost(p,targets+t,references+t)!=0)break;
+            if(t==nt) { for(t=0;t<nt;t++)pairs[t]=t;matched=nt;goto aligned; }
+        }
         cells=(nt+1)*(nr+1);
         if(cells>capacity) { steps=ds_alloc_uninit(&p->arena,cells);capacity=cells;if(!steps)goto memory; }
         if(nr+1>score_capacity) { scores=ds_alloc_uninit(&p->arena,2*(nr+1)*sizeof(double));score_capacity=nr+1;if(!scores)goto memory; }
         for(r=0;r<=nr;r++)scores[r]=r*.06;
         for(t=1;t<=nt;t++) {
+            const PLayerPosition *target=targets+t-1;
+            double reach=.22*target->size+.03;
+            size_t lo=0,hi=nr,start,stop;
             double *previous=scores+((t-1)&1)*(nr+1),*current=scores+(t&1)*(nr+1);current[0]=t*.06;
+            /* The original cost rejects any pair beyond this interval, since
+             * min(target size, reference size) cannot exceed target size.
+             * Keep the same DP and tie order; skip only impossible geometry. */
+            while(lo<hi) { size_t mid=lo+(hi-lo)/2;if(target->x-references[mid].x>reach)lo=mid+1;else hi=mid; }
+            start=lo;hi=nr;
+            while(lo<hi) { size_t mid=lo+(hi-lo)/2;if(references[mid].x-target->x<=reach)lo=mid+1;else hi=mid; }
+            stop=lo;
             for(r=1;r<=nr;r++) {
-                double best=previous[r-1]+p_layer_cost(p,targets+t-1,references+r-1);unsigned char step=0;
-                if(previous[r]+.06<best) { best=previous[r]+.06;step=1; }
+                double best;unsigned char step;
+                if(r-1>=start && r-1<stop) {
+                    best=previous[r-1]+p_layer_cost(p,target,references+r-1);step=0;
+                    if(previous[r]+.06<best) { best=previous[r]+.06;step=1; }
+                } else { best=previous[r]+.06;step=1; }
                 if(current[r-1]+.06<best) { best=current[r-1]+.06;step=2; }
                 current[r]=best;steps[t*(nr+1)+r]=step;
             }
@@ -90,6 +110,7 @@ static int p_reconcile_layers(PPage *p) {
             if(!step) { pairs[--t]=--r;matched++; }
             else if(step==1)t--;else r--;
         }
+aligned:
         /* A few nearby characters are insufficient evidence of a duplicated
          * text line. Keep all source text when the layers do not agree. */
         if(matched<3 || matched*5<nt*4 || matched*5<nr*4)continue;

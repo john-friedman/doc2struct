@@ -183,12 +183,29 @@ static int font_point_compare(FontPoint a,FontPoint b) {
     if(a.x!=b.x) return a.x<b.x?-1:1;if(a.y!=b.y) return a.y<b.y?-1:1;return (a.on>b.on)-(a.on<b.on);
 }
 static int font_contour_compare(const FontContour *a,const FontContour *b) {
-    size_t i,n=a->count<b->count?a->count:b->count;
-    for(i=0;i<n;i++) { int cmp=font_point_compare(a->points[(a->rotation+i)%a->count],b->points[(b->rotation+i)%b->count]);if(cmp)return cmp; }
+    size_t i,n=a->count<b->count?a->count:b->count,ai=a->rotation,bi=b->rotation;
+    for(i=0;i<n;i++) {
+        int cmp=font_point_compare(a->points[ai],b->points[bi]);if(cmp)return cmp;
+        if(++ai==a->count)ai=0;if(++bi==b->count)bi=0;
+    }
     return (a->count>b->count)-(a->count<b->count);
 }
 static void font_hash_word(uint64_t *a,uint64_t *b,uint32_t word) {
     unsigned i;for(i=0;i<4;i++,word>>=8) { unsigned byte=word&255;*a=(*a^byte)*UINT64_C(1099511628211);*b=(*b^(byte^165))*UINT64_C(1099511628211); }
+}
+/* Runtime path keys consume canonical 32-bit coordinates, not serialized
+ * bytes. Two independent full-width accumulators avoid eight dependent
+ * byte-wise multiplies per coordinate. Generated control fingerprints keep
+ * their existing byte format above. */
+static void font_path_hash_word(uint64_t *a,uint64_t *b,uint32_t word) {
+    *a=(*a^word)*UINT64_C(11400714785074694791);
+    *b=(*b+word)*UINT64_C(14029467366897019727);*b=(*b<<23)|(*b>>41);
+}
+/* Coordinates have already passed their integer range check. Truncation and
+ * the exact fractional remainder implement round()'s ties away from zero. */
+static int32_t font_round_coordinate(double value) {
+    int32_t whole=(int32_t)value;double fraction=value-whole;
+    return whole+(fraction>=.5)-(fraction<=-.5);
 }
 /* Returns 2 for a truly empty glyph, 1 for an outline, and 0 when unsupported. */
 static int font_outline_control_identity(const FontOutlines *font,size_t gid,uint64_t *a,uint64_t *b,double precision) {
@@ -203,13 +220,13 @@ static int font_outline_control_identity(const FontOutlines *font,size_t gid,uin
         for(j=first;j<=outline.ends[i];j++) {
             double x=outline.points[j].x*scale,y=outline.points[j].y*scale;
             if(!(fabs(x)<=33554432 && fabs(y)<=33554432))goto done;
-            points[used++]=(FontPoint){(int32_t)round(x),(int32_t)round(y),outline.points[j].on};
+            points[used++]=(FontPoint){font_round_coordinate(x),font_round_coordinate(y),outline.points[j].on};
         }
         if(n>1 && !font_point_compare(points[start],points[start+n-1])) { n--;used--; }
         while(changed && n>2) {
             changed=0;
             for(j=0;j<n;j++) {
-                FontPoint p=points[start+(j+n-1)%n],q=points[start+j],r=points[start+(j+1)%n];
+                FontPoint p=points[start+(j?j-1:n-1)],q=points[start+j],r=points[start+(j+1==n?0:j+1)];
                 int remove=!font_point_compare(p,q) || (q.on && !p.on && !r.on && 2*q.x==p.x+r.x && 2*q.y==p.y+r.y);
                 if(p.on && q.on && r.on && (int64_t)(q.x-p.x)*(r.y-q.y)==(int64_t)(q.y-p.y)*(r.x-q.x) &&
                    (int64_t)(q.x-p.x)*(r.x-q.x)+(int64_t)(q.y-p.y)*(r.y-q.y)>=0) remove=1;
@@ -223,8 +240,8 @@ static int font_outline_control_identity(const FontOutlines *font,size_t gid,uin
     for(i=1;i<outline.contours;i++) { FontContour value=contours[i];j=i;while(j && font_contour_compare(&value,contours+j-1)<0) { contours[j]=contours[j-1];j--; }contours[j]=value; }
     *a=UINT64_C(14695981039346656037);*b=UINT64_C(7809847782465536322);font_hash_word(a,b,(uint32_t)outline.contours);
     for(i=0;i<outline.contours;i++) {
-        FontContour *c=contours+i;font_hash_word(a,b,(uint32_t)c->count);
-        for(j=0;j<c->count;j++) { FontPoint p=c->points[(c->rotation+j)%c->count];font_hash_word(a,b,(uint32_t)p.x);font_hash_word(a,b,(uint32_t)p.y);font_hash_word(a,b,p.on); }
+        FontContour *c=contours+i;size_t cursor=c->rotation;font_hash_word(a,b,(uint32_t)c->count);
+        for(j=0;j<c->count;j++) { FontPoint p=c->points[cursor];font_hash_word(a,b,(uint32_t)p.x);font_hash_word(a,b,(uint32_t)p.y);font_hash_word(a,b,p.on);if(++cursor==c->count)cursor=0; }
     }
     result=1;
 done:

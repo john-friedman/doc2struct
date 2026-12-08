@@ -9,6 +9,7 @@ typedef struct PValue PValue;
 typedef struct { Str key; PValue *value; } PPair;
 struct PValue {
     int kind;
+    unsigned object_id;
     double num;
     Str str;
     PValue **items;
@@ -33,6 +34,7 @@ typedef struct {
 #ifdef DS_UPSTREAM_FONTS
     void *upstream_fonts;
     Vec upstream_bindings;
+    Map recovery_fonts;
 #endif
     Arena arena;
     Arena *stream_arena;
@@ -146,7 +148,7 @@ static PDF_INLINE PValue *p_new(PLex *l,int kind) {
         v=l->values+l->value_count++;
         /* Each operand reader writes its own payload. Content tokens do not
          * own streams; clearing an entire indirect-object header wastes work. */
-        v->gen=0;v->has_stream=0;
+        v->gen=0;v->has_stream=0;v->object_id=0;
     } else {
         if(!l->content && ++l->doc->nodes>PDF_MAX_OBJECTS) { p_error(l->doc,"PDF syntax object limit");return NULL; }
         v=ds_alloc(l->arena,sizeof(*v));
@@ -294,7 +296,7 @@ static PValue *p_value_start(PLex *l,unsigned depth) {
             fraction=1;l->pos++;
             while(l->pos<l->bytes.n && l->bytes.p[l->pos]>='0' && l->bytes.p[l->pos]<='9') { l->pos++;digits=1; }
         }
-        if(!digits) { p_error(l->doc,"invalid PDF number");return NULL; }
+        if(!digits && l->pos<l->bytes.n && !p_delim((unsigned char)l->bytes.p[l->pos])) { p_error(l->doc,"invalid PDF number");return NULL; }
         v->str=(Str){l->bytes.p+number_start,l->pos-number_start};
         if(l->content && !l->dictionary_depth) {
             size_t significant=integer_start;
@@ -391,6 +393,15 @@ static Str p_inflate_fallback(PDoc *d,Str in) {
          * decoded prefix only when the decoder requests input at physical EOF;
          * malformed codes and checksum failures still reject the stream. */
         if(status==TINFL_STATUS_NEEDS_MORE_INPUT && pos==in.n && used)break;
+        /* An empty, complete deflate payload can also omit its checksum.
+         * Validate its header and final block with the raw decoder; a partial
+         * header or malformed block must not turn into a successful empty PDF. */
+        if(status==TINFL_STATUS_NEEDS_MORE_INPUT && pos==in.n && !used && in.n>2 && d->inflater) {
+            unsigned cmf=(unsigned char)in.p[0],flg=(unsigned char)in.p[1];size_t consumed=0,decoded=0;
+            if((cmf&15)==8 && (cmf>>4)<=7 && !((cmf*256+flg)%31) && !(flg&32) &&
+               libdeflate_deflate_decompress_ex(d->inflater,in.p+2,in.n-2,out,cap,&consumed,&decoded)==LIBDEFLATE_SUCCESS &&
+               !decoded && in.n-2-consumed<4)break;
+        }
         if(status!=TINFL_STATUS_HAS_MORE_OUTPUT || cap>=PDF_MAX_STREAM) { free(out); p_error(d,"invalid or oversized PDF Flate stream"); return (Str){0}; }
         cap*=2; { void *next=realloc(out,cap); if(!next) { free(out); p_error(d,"out of memory inflating PDF"); return (Str){0}; } out=next; }
     }
@@ -398,6 +409,7 @@ static Str p_inflate_fallback(PDoc *d,Str in) {
 }
 static Str p_inflate(PDoc *d,Str in) {
     size_t capacity=in.n<1024*1024?65536+in.n*16:16*1024*1024,used=0;
+    if(!in.n)return p_decode_keep(d,"",0);
     if(!d->inflater) d->inflater=libdeflate_alloc_decompressor();
     if(d->inflater && capacity>d->inflate_capacity) {
         void *buffer=realloc(d->inflate_buffer,capacity);
@@ -583,6 +595,7 @@ static PValue *p_resolve_impl(PDoc *d,PValue *v) {
         }
         d->xref[id].loading=0; d->xref[id].value=resolved;
         if(!resolved) { p_error(d,"cannot resolve PDF object"); return NULL; }
+        resolved->object_id=id;
         v=resolved;
     }
     return v;
@@ -668,8 +681,9 @@ static int p_linearized_xref(PDoc *d,size_t header,size_t *offset) {
     if(!dictionary || p_num(p_get(dictionary,"Linearized"),0)!=1 || p_size(p_get(dictionary,"L"),0)!=d->input.n || !p_match(&l,"endobj"))return 0;
     p_skip(&l);if(!p_xref_pointer(d->input,l.pos))return 0;*offset=l.pos;return 1;
 }
+#include "pdf_repair.h"
 static int p_open(PDoc *d,Str input,doc2struct_error *error) {
-    size_t i,offset=0; Str header=p_find((Str){input.p,input.n<1024?input.n:1024},"%PDF-");
+    size_t i,offset=0,tail=0;int rebuilt=0,relocated=0; Str header=p_find((Str){input.p,input.n<1024?input.n:1024},"%PDF-");
     d->input=input;d->error=error;
     if(!d->pool) { d->local_pool.limit=DS_DEFAULT_CACHE_SIZE;d->pool=&d->local_pool; }
     d->arena.pool=d->pool;
@@ -677,6 +691,7 @@ static int p_open(PDoc *d,Str input,doc2struct_error *error) {
     if(!header.p) return p_error(d,"invalid PDF header");
     for(i=input.n;i>0;i--) if(input.n-(i-1)>=9 && !memcmp(input.p+i-1,"startxref",9)) {
         size_t pos=i+8,start;int valid=pos<input.n && p_white((unsigned char)input.p[pos]);
+        tail=i-1;
         while(pos<input.n && p_white((unsigned char)input.p[pos]))pos++;start=pos;
         while(pos<input.n && (unsigned)(input.p[pos]-'0')<10) {
             unsigned digit=input.p[pos++]-'0';if(offset>(SIZE_MAX-digit)/10) { valid=0;break; }offset=offset*10+digit;
@@ -684,10 +699,17 @@ static int p_open(PDoc *d,Str input,doc2struct_error *error) {
         if(pos==start || (pos<input.n && !p_white((unsigned char)input.p[pos])))valid=0;
         if(!valid || !p_xref_pointer(input,offset))offset=0;break;
     }
-    if(!offset && !p_linearized_xref(d,(size_t)(header.p-input.p),&offset)) return p_error(d,"missing or invalid PDF startxref");
-    if(!p_xref(d,offset,0,0)) return 0;
-    if(!p_crypt_open(d)) return 0;
+    if(!offset && tail)relocated=p_tail_xref(input,tail,&offset);
+    if(!offset)p_linearized_xref(d,(size_t)(header.p-input.p),&offset);
+    if(!offset || d->failed || !p_xref(d,offset,0,0) || (relocated && !p_repaired_index_headers(d))) {
+        if(!p_rebuild_xref(d))return 0;rebuilt=1;
+    }
+resolve_catalog:
+    if(!d->crypt_ready && !p_crypt_open(d)) return 0;
     d->root=p_resolve(d,d->root);
+    if((!d->root || d->root->kind!=P_DICT || d->failed) && !rebuilt) {
+        if(!p_rebuild_xref(d))return 0;rebuilt=1;goto resolve_catalog;
+    }
     if(!d->root || d->root->kind!=P_DICT) return p_error(d,"missing PDF document catalog");
     return !d->failed;
 }

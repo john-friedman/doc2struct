@@ -51,7 +51,7 @@ typedef struct {
     PTextBoundary text_boundary;
 #ifdef DS_UPSTREAM_FONTS
     PInkRecent ink_recent[7];size_t ink_head,ink_count;
-    PInkRun ink_runs[5];size_t ink_nrun;
+    PInkRun ink_runs[5];size_t ink_nrun,ink_runhead;
     Vec ink_codes[6];size_t ink_codehead,ink_glyphs;
 #endif
     int replay;
@@ -61,6 +61,7 @@ typedef struct {
     PValue **token_elements[PDF_MAX_DEPTH+1];
     PTextItem *text_items[PDF_MAX_DEPTH+1];
     PState *saved_states[PDF_MAX_DEPTH+1];
+    size_t saved_capacity[PDF_MAX_DEPTH+1];
     PMark *marked_states[PDF_MAX_DEPTH+1];
     PMatrix display;
     PValue *page,*resources;
@@ -449,11 +450,23 @@ static int p_paint(PPage *p,PFrame *f,int fill,int stroke,int structural) {
 }
 static PMatrix p_matrix(PValue **v) { return (PMatrix){v[0]->num,v[1]->num,v[2]->num,v[3]->num,v[4]->num,v[5]->num}; }
 static int p_actual(PPage *p,PFrame *frame,PMark mark) {
-    doc2struct_pdf_glyph *g=p->glyphs.p,box;size_t i,n=0,index=0;PTextString text=p_text_string(mark.actual),count=text;uint32_t cp;
+    doc2struct_pdf_glyph *g=p->glyphs.p,box;size_t i,n=0,index=0,bad=0,good=0;PTextString text=p_text_string(mark.actual),count=text;uint32_t cp;
     if(!mark.has_actual || !mark.actual.n || mark.first>=p->glyphs.n) return 1;
     box=g[mark.first];
     for(i=mark.first+1;i<p->glyphs.n;i++) { box.left=pdf_min(box.left,g[i].left);box.right=pdf_max(box.right,g[i].right);box.top=pdf_min(box.top,g[i].top);box.bottom=pdf_max(box.bottom,g[i].bottom); }
-    while(p_text_string_next(&count,&cp))if(cp>=32 || p_space(cp))n++;
+    while(p_text_string_next(&count,&cp)) {
+        if(cp>=32 || p_space(cp))n++;
+        if(cp>=32 && !p_space(cp)) {
+            if(font_label_textual((FontLabel){cp,{0}}))good++;else bad++;
+        }
+    }
+    /* An accessibility replacement containing only undecodable characters
+     * cannot improve an independently decoded painted span. Retain those
+     * source glyphs, their geometry and text units instead of erasing them.
+     * Meaningful ActualText remains authoritative, including ligatures and
+     * replacements whose length differs from the painted character count. */
+    if(bad && !good)for(i=mark.first;i<p->glyphs.n;i++)
+        if(!p_space(g[i].unicode) && font_label_textual((FontLabel){g[i].unicode,{0}}))return 1;
     p->glyphs.n=mark.first;
     /* ActualText replaces a span, rather than describing each underlying
      * character. Never reuse its contextual text as a font-code mapping. */
@@ -544,13 +557,16 @@ static int p_inline_image(PPage *p,PLex *l) {
     if(length && length<=l->bytes.n-start) { l->pos=start+length;if(p_match(l,"EI")) return 1; }
     /* Encoded inline images have no byte length. EI requires delimiters and a
      * plausible following content token, reducing false matches in image bytes. */
-    for(i=start+1;i+2<l->bytes.n;i++) if(l->bytes.p[i]=='E' && l->bytes.p[i+1]=='I' && p_white((unsigned char)l->bytes.p[i-1]) && p_delim((unsigned char)l->bytes.p[i+2])) {
-        l->pos=i+2;return 1;
+    for(i=start+1;i+2<l->bytes.n;) {
+        const char *candidate=memchr(l->bytes.p+i,'E',l->bytes.n-i-2);
+        if(!candidate)break;i=(size_t)(candidate-l->bytes.p);
+        if(l->bytes.p[i+1]=='I' && p_white((unsigned char)l->bytes.p[i-1]) && p_delim((unsigned char)l->bytes.p[i+2])) { l->pos=i+2;return 1; }
+        i++;
     }
     return p_error(p->doc,"unterminated PDF inline image");
 }
 static int p_operands(PPage *p,PValue **args,size_t n,size_t needed,int numeric) {
-    size_t i;if(n!=needed) return p_error(p->doc,"invalid PDF content operator operands");
+    size_t i;if(needed && n!=needed) return p_error(p->doc,"invalid PDF content operator operands");
     if(numeric) for(i=0;i<n;i++) {
         if(args[i]->kind!=P_NUM) return p_error(p->doc,"PDF content operator requires numeric operands");
         if(numeric==1) p_number(args[i]);
@@ -573,9 +589,52 @@ static PDF_INLINE int p_content_number_slice(PLex *l,Str *number) {
     if(data[pos]=='+' || data[pos]=='-') pos++;
     while(pos<end && (unsigned)(data[pos]-'0')<10) { pos++;digits=1; }
     if(pos<end && data[pos]=='.') { pos++;while(pos<end && (unsigned)(data[pos]-'0')<10) { pos++;digits=1; } }
-    if(!digits) return p_error(l->doc,"invalid PDF number");
+    if(!digits && pos<end && !p_delim((unsigned char)data[pos])) return p_error(l->doc,"invalid PDF number");
     if(pos-start>=309) { PValue *v=p_value_start(l,0);if(!v) return 0;*number=v->str;return 1; }
     *number=(Str){data+start,pos-start};l->pos=pos;return 1;
+}
+/* Adjacent drawing commands have no text effect when vectors are disabled.
+ * Validate their ordinary numeric grammar in place, retaining no operands.
+ * Stop before the first state/text/container token and let the main reader
+ * handle it. In particular, do not scan through strings, names or comments. */
+static int p_graphics_span(PPage *page,PLex *lex) {
+    const char *data=lex->bytes.p;size_t end=lex->bytes.n,pos=lex->pos;
+    for(;;) {
+        size_t n=0,start,operations=0;unsigned key=0,needed;
+        for(;;) {
+            unsigned c;
+            while(pos<end && p_white((unsigned char)data[pos]))pos++;
+            if(pos==end)goto done;c=(unsigned char)data[pos];start=pos;
+            if((unsigned)(c-'0')>=10 && c!='+' && c!='-' && c!='.')break;
+            if(n==64)goto done;
+            if(c=='+' || c=='-')pos++;
+            { size_t digits=0;
+              while(pos<end && (unsigned)(data[pos]-'0')<10) { pos++;digits++; }
+              if(pos<end && data[pos]=='.') { pos++;while(pos<end && (unsigned)(data[pos]-'0')<10) { pos++;digits++; } }
+              if(!digits || pos-start>=309)goto done;
+            }
+            n++;operations++;
+        }
+        if(p_delim((unsigned char)data[pos]))goto done;
+        while(pos<end && !p_delim((unsigned char)data[pos]))pos++;
+        if(pos-start>3)goto done;
+        { size_t i;for(i=0;i<pos-start;i++)key|=(unsigned)(unsigned char)data[start+i]<<(8*i); }
+        switch(key) {
+        case 109:case 108:needed=2;break;
+        case 25970:case 118:case 121:needed=4;break;
+        case 99:needed=6;break;
+        case 119:needed=1;break;
+        case 104:case 83:case 115:case 102:case 70:case 10854:
+        case 66:case 10818:case 98:case 10850:case 110:needed=0;break;
+        default:goto done;
+        }
+        if(n!=needed)goto done;
+        if(operations+1>100000000-page->operations)return p_error(page->doc,"PDF content operation limit");
+        page->operations+=operations+1;lex->pos=pos;
+        continue;
+done:
+        return 1;
+    }
 }
 /* TJ adjustments are needed numeric operands. Validate/convert small integers
  * in one walk, retaining the original floating decoder for other spellings.
@@ -603,11 +662,22 @@ static int p_content_args(PLex *l,PValue **args,Str *numbers,size_t n) {
     return 1;
 }
 static PDF_INLINE int p_numeric_args(PPage *p,PValue **args,Str *numbers,double *values,size_t n,size_t needed) {
-    size_t i;if(n!=needed) return p_error(p->doc,"invalid PDF content operator operands");
-    for(i=0;i<n;i++) {
+    size_t i;(void)p;
+    /* PDFium GetNumber reads from the top of the operand stack, returning
+     * zero for missing or nonnumeric operands. Keep the ordinary exact-count
+     * path simple; damaged drawing/transform operators use the same rule. */
+    if(n!=needed) {
+        size_t first=n>needed?n-needed:0,pad=n<needed?needed-n:0;
+        for(i=0;i<pad;i++)values[i]=0;
+        for(i=pad;i<needed;i++) {
+            size_t at=first+i-pad;
+            values[i]=args[at]?(args[at]->kind==P_NUM?p_number(args[at]):0):p_decode_number(numbers[at]);
+        }
+        return 1;
+    }
+    for(i=0;i<needed;i++) {
         if(args[i]) {
-            if(args[i]->kind!=P_NUM) return p_error(p->doc,"PDF content operator requires numeric operands");
-            values[i]=p_number(args[i]);
+            values[i]=args[i]->kind==P_NUM?p_number(args[i]):0;
         } else values[i]=p_decode_number(numbers[i]);
     }
     return 1;
@@ -737,18 +807,26 @@ static int p_content(PPage *p,PFrame *f,Str data,unsigned depth) {
 dispatch:
         key=p_operator(op);
         if(key==119 || key==109 || key==108 || key==25970 || key==99 || key==118 || key==121) {
-            size_t needed=key==119?1:(key==109||key==108)?2:key==99?6:4,i;
-            if(n!=needed) { p_error(p->doc,"invalid PDF content operator operands");goto failed; }
-            for(i=0;i<n;i++) if(args[i] && args[i]->kind!=P_NUM) { p_error(p->doc,"PDF content operator requires numeric operands");goto failed; }
-            if(!p->vectors) goto operator_done;
+            size_t needed=key==119?1:(key==109||key==108)?2:key==99?6:4;
+            if(!p->vectors) { if(!p_graphics_span(p,&l))goto failed;goto operator_done; }
             if(!p_numeric_args(p,args,numbers,values,n,needed)) goto failed;
         }
         switch(key) {
         case 113: /* q */
-        { ARGS(0);if(f->nsaved==PDF_MAX_DEPTH) { p_error(p->doc,"PDF graphics state nesting limit");goto failed; }
+        { ARGS(0);if(f->nsaved==1024) { p_error(p->doc,"PDF graphics state nesting limit");goto failed; }
             if(!f->saved) {
-                if(!p->saved_states[depth]) p->saved_states[depth]=ds_alloc_uninit(&p->arena,PDF_MAX_DEPTH*sizeof(PState));
+                if(!p->saved_states[depth]) {
+                    p->saved_states[depth]=ds_alloc_uninit(&p->arena,PDF_MAX_DEPTH*sizeof(PState));p->saved_capacity[depth]=PDF_MAX_DEPTH;
+                }
                 f->saved=p->saved_states[depth];if(!f->saved) { p_error(p->doc,"out of memory saving PDF graphics state");goto failed; }
+            }
+            /* Graphics saves do not recurse through PDF objects or Forms.
+             * Grow their compact state stack independently, retaining the
+             * ordinary allocation size for documents with shallow saves. */
+            if(f->nsaved==p->saved_capacity[depth]) {
+                size_t capacity=p->saved_capacity[depth]*2;PState *saved=ds_alloc_uninit(&p->arena,capacity*sizeof(*saved));
+                if(!saved) { p_error(p->doc,"out of memory saving PDF graphics state");goto failed; }
+                memcpy(saved,f->saved,f->nsaved*sizeof(*saved));f->saved=p->saved_states[depth]=saved;p->saved_capacity[depth]=capacity;
             }
             f->saved[f->nsaved++]=*s;
             break;
@@ -868,7 +946,7 @@ dispatch:
         case 99: /* c */
         case 118: /* v */
         case 121: /* y */
-        { if(!p->vectors) break;f->path_curved=1;f->x=values[n-2];f->y=values[n-1]; 
+        { size_t last=key==99?6:4;if(!p->vectors) break;f->path_curved=1;f->x=values[last-2];f->y=values[last-1];
             break;
         }
         case 83: /* S */

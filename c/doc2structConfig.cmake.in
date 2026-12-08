@@ -1,4 +1,27 @@
 @PACKAGE_INIT@
 
+if(@DOC2STRUCT_UPSTREAM_FONTS@ AND NOT TARGET doc2struct::font_runtime)
+    add_library(doc2struct::font_runtime SHARED IMPORTED)
+    set_target_properties(doc2struct::font_runtime PROPERTIES
+        IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_BINDIR@/@DOC2STRUCT_FONT_FILENAME@")
+    if(WIN32)
+        set_target_properties(doc2struct::font_runtime PROPERTIES
+            IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/doc2struct_fonts.lib")
+    endif()
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/doc2structTargets.cmake")
+function(doc2struct_copy_font_runtime target)
+    if(TARGET doc2struct::font_runtime)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:doc2struct::font_runtime>" "$<TARGET_FILE_DIR:${target}>")
+        if(APPLE)
+            set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "@loader_path")
+            set_property(TARGET ${target} APPEND PROPERTY INSTALL_RPATH "@loader_path")
+        elseif(UNIX)
+            set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "$ORIGIN")
+            set_property(TARGET ${target} APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+        endif()
+    endif()
+endfunction()
 check_required_components(doc2struct)

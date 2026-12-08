@@ -2,28 +2,30 @@
  * forms, stroked paths and text. Interpret once per program/resources/matrix;
  * retain only glyph outlines, metrics and explicit text, never a display list. */
 typedef struct PType3Shape PType3Shape;
-struct PType3Shape { FontTransform matrix;PValue *resources;PType3Glyph glyph;double wx,wy;PType3Shape *next; };
-typedef struct { FontShapePath path;unsigned char closed[64];int open; } PType3Path;
+struct PType3Shape { FontTransform matrix;PValue *resources;PType3Glyph glyph;double wx,wy;int independent;PType3Shape *next; };
+typedef struct { FontShapePath path;FontGeometry exact;unsigned char closed[64];int open; } PType3Path;
 typedef struct {
     FontTransform matrix;double width,miter;unsigned cap,join;
     PFont *font;PValue *font_resources;double size,charspace,wordspace,scale,rise;PMatrix text,line;
 } PType3State;
 typedef struct {
     PDoc *doc;Arena arena;FontGeometry *geometry;Vec text;size_t budget;
-    double wx,wy;int painted,complete,text_valid,text_private;
+    double wx,wy;int painted,complete,text_valid,text_private,dependent;
 } PType3Context;
 static int p_inline_image(PPage *,PLex *);
 static int p_type3_run(PType3Context *,Str,PValue *,PType3State,unsigned);
 static void p_type3_resources(PDoc *,PFont *,PValue *);
 static void p_type3_end_path(PType3Path *p) {
-    if(p->open) { font_shape_close(&p->path);p->open=0; }
+    if(p->open) { if(!font_geometry_close(&p->exact))p->path.overflow=1;font_shape_close(&p->path);p->open=0; }
 }
 static int p_type3_move(PType3Path *p,double x,double y) {
     if(!(fabs(x)<=64 && fabs(y)<=64))return 0;p_type3_end_path(p);
+    if(!p->path.count)p->exact.budget=32768;
+    if(!font_geometry_move(&p->exact,x,y))return 0;
     font_shape_point(&p->path,x,y);p->open=1;return !p->path.overflow;
 }
 static int p_type3_line(PType3Path *p,double x,double y) {
-    if(!p->open || !(fabs(x)<=64 && fabs(y)<=64))return 0;font_shape_point(&p->path,x,y);return !p->path.overflow;
+    if(!p->open || !(fabs(x)<=64 && fabs(y)<=64) || !font_geometry_line(&p->exact,x,y))return 0;font_shape_point(&p->path,x,y);return !p->path.overflow;
 }
 static int p_type3_close(PType3Path *p) {
     size_t first=p->path.contours?p->path.ends[p->path.contours-1]:0;
@@ -33,7 +35,8 @@ static int p_type3_close(PType3Path *p) {
 }
 static int p_type3_curve(PType3Path *p,double ax,double ay,double bx,double by,double x,double y) {
     size_t n=p->path.count;double px,py;unsigned i;if(!p->open || !n)return 0;px=p->path.points[n-1][0];py=p->path.points[n-1][1];
-    for(i=1;i<=16;i++) { double t=i/16.0,s=1-t;if(!p_type3_line(p,s*s*s*px+3*s*s*t*ax+3*s*t*t*bx+t*t*t*x,s*s*s*py+3*s*s*t*ay+3*s*t*t*by+t*t*t*y))return 0; }return 1;
+    if(!font_geometry_curve(&p->exact,ax,ay,bx,by,x,y))return 0;
+    for(i=1;i<=16;i++) { double t=i/16.0,s=1-t;font_shape_point(&p->path,s*s*s*px+3*s*s*t*ax+3*s*t*t*bx+t*t*t*x,s*s*s*py+3*s*s*t*ay+3*s*t*t*by+t*t*t*y); }return !p->path.overflow;
 }
 static int p_type3_polygon(FontGeometry *g,const double *xy,size_t count) {
     size_t i;if(!count || !font_geometry_move(g,xy[0],xy[1]))return 0;
@@ -105,8 +108,16 @@ static int p_type3_paint(PType3Context *ctx,PType3Path *p,PType3State state,int 
         if(stroke && state.cap==1 && end>first)ctx->painted=1;first=end;
     }
     first=0;
-    if(fill)for(c=0;c<p->path.contours;c++) {
-        size_t end=p->path.ends[c];if(end>first && !p_type3_polygon(ctx->geometry,p->path.points[first],end-first))return 0;first=end;
+    if(fill) {
+        FontGeometry *g=ctx->geometry;double saved[6]={g->area,g->mx,g->my,g->mxx,g->myy,g->mxy};unsigned contours=g->contours;
+        for(c=0;c<p->path.contours;c++) {
+            size_t end=p->path.ends[c];if(end>first && !p_type3_polygon(g,p->path.points[first],end-first))return 0;first=end;
+        }
+        /* Keep sampled paths for strokes and path identities, but retain the
+         * original curves' exact moments and extrema for glyph recognition. */
+        g->area=saved[0]+p->exact.area;g->mx=saved[1]+p->exact.mx;g->my=saved[2]+p->exact.my;
+        g->mxx=saved[3]+p->exact.mxx;g->myy=saved[4]+p->exact.myy;g->mxy=saved[5]+p->exact.mxy;g->contours=contours+p->exact.contours;
+        if(p->path.count) { g->min_x=pdf_min(g->min_x,p->exact.min_x);g->min_y=pdf_min(g->min_y,p->exact.min_y);g->max_x=pdf_max(g->max_x,p->exact.max_x);g->max_y=pdf_max(g->max_y,p->exact.max_y); }
     }
     if(fill && p->path.count && !p_type3_group(ctx->geometry,even_odd))return 0;
     if(stroke && !p_type3_stroke(ctx,p,state))return 0;
@@ -168,7 +179,7 @@ static int p_type3_run(PType3Context *ctx,Str data,PValue *resources,PType3State
         else if(ds_is(op,"W") || ds_is(op,"W*")) { if(n)return 0;ctx->complete=0; }
         else if(ds_is(op,"Do")) {
             PValue *objects,*object=NULL,*matrix,*child;PType3State next=state;Str stream;
-            if(n!=1 || args[0]->kind!=P_NAME)return 0;objects=p_field(ctx->doc,resources,"XObject");
+            if(n!=1 || args[0]->kind!=P_NAME)return 0;ctx->dependent=1;objects=p_field(ctx->doc,resources,"XObject");
             if(objects && objects->kind==P_DICT)for(i=0;i<objects->count;i++)if(ds_eq(objects->pairs[i].key,args[0]->str))object=p_optional_font_object(ctx->doc,objects->pairs[i].value,&stream);
             if(!object)return 0;
             if(p_named(p_get(object,"Subtype"),"Form")) {
@@ -178,7 +189,7 @@ static int p_type3_run(PType3Context *ctx,Str data,PValue *resources,PType3State
         } else if(ds_is(op,"BI")) {
             PPage page={0};page.doc=ctx->doc;if(n || !p_inline_image(&page,&lex))return 0;ctx->painted=1;ctx->complete=0;
         } else if(ds_is(op,"gs")) {
-            PValue *dict,*gs=NULL;if(n!=1 || args[0]->kind!=P_NAME)return 0;dict=p_field(ctx->doc,resources,"ExtGState");
+            PValue *dict,*gs=NULL;if(n!=1 || args[0]->kind!=P_NAME)return 0;ctx->dependent=1;dict=p_field(ctx->doc,resources,"ExtGState");
             if(dict && dict->kind==P_DICT)for(i=0;i<dict->count;i++)if(ds_eq(dict->pairs[i].key,args[0]->str))gs=p_resolve(ctx->doc,dict->pairs[i].value);
             if(!gs)return 0;state.width=p_num(p_field(ctx->doc,gs,"LW"),state.width);state.cap=(unsigned)p_size(p_field(ctx->doc,gs,"LC"),state.cap);state.join=(unsigned)p_size(p_field(ctx->doc,gs,"LJ"),state.join);state.miter=p_num(p_field(ctx->doc,gs,"ML"),state.miter);
             { PValue *font=p_field(ctx->doc,gs,"Font");if(font && font->kind==P_ARRAY && font->count>=2) {
@@ -190,7 +201,7 @@ static int p_type3_run(PType3Context *ctx,Str data,PValue *resources,PType3State
             if(n!=(ds_is(op,"BDC")?2u:1u) || nmarks==PDF_MAX_DEPTH)return 0;
             if(n==2) {
                 props=args[1];if(props->kind==P_NAME) {
-                    PValue *dict=p_field(ctx->doc,resources,"Properties");props=NULL;
+                    PValue *dict;ctx->dependent=1;dict=p_field(ctx->doc,resources,"Properties");props=NULL;
                     if(dict && dict->kind==P_DICT)for(i=0;i<dict->count;i++)if(ds_eq(dict->pairs[i].key,args[1]->str))props=dict->pairs[i].value;
                 }
             }
@@ -210,7 +221,7 @@ static int p_type3_run(PType3Context *ctx,Str data,PValue *resources,PType3State
             }
         } else if(ds_is(op,"BT")) { state.text=state.line=p_identity(); }
         else if(ds_is(op,"Tf")) {
-            PValue *dict,*font=NULL;if(n!=2 || args[0]->kind!=P_NAME || args[1]->kind!=P_NUM)return 0;dict=p_field(ctx->doc,resources,"Font");
+            PValue *dict,*font=NULL;if(n!=2 || args[0]->kind!=P_NAME || args[1]->kind!=P_NUM)return 0;ctx->dependent=1;dict=p_field(ctx->doc,resources,"Font");
             if(dict && dict->kind==P_DICT)for(i=0;i<dict->count;i++)if(ds_eq(dict->pairs[i].key,args[0]->str))font=dict->pairs[i].value;
             if(!font || !(state.font=p_font(ctx->doc,font)))return 0;state.size=p_number(args[1]);
             state.font_resources=resources;
@@ -226,7 +237,7 @@ static int p_type3_run(PType3Context *ctx,Str data,PValue *resources,PType3State
     }
     return !n;
 }
-static int p_type3_outline(PDoc *doc,PFont *font,Str data,FontTransform matrix,FontGeometry *geometry,double *wx,double *wy,PType3Glyph *glyph) {
+static int p_type3_outline(PDoc *doc,PFont *font,Str data,FontTransform matrix,FontGeometry *geometry,double *wx,double *wy,PType3Glyph *glyph,int *independent) {
     PType3Context ctx={0};PType3State state={0};int ok;doc2struct_error local={{0}},*saved=doc->error;
     PValue *resources=font->type3_resources;PType3Glyph *glyphs=font->type3_glyphs;PCharacter *characters=font->characters[0];
     if(doc->type3_depth>=4)return 0;
@@ -245,6 +256,7 @@ static int p_type3_outline(PDoc *doc,PFont *font,Str data,FontTransform matrix,F
     doc->error=saved;
     if(doc->failed && !doc->arena.error[0] && !strstr(local.message,"out of memory"))doc->failed=0;
     else if(doc->failed && saved)snprintf(saved->message,sizeof(saved->message),"%s",local.message);
+    *independent=ok && ctx.complete && !doc->failed && !ctx.dependent;
     ds_arena_free(&ctx.arena);return ok && ctx.complete && !doc->failed;
 }
 static void p_type3_resources(PDoc *doc,PFont *font,PValue *inherited) {
@@ -297,20 +309,22 @@ static PType3Glyph *p_type3_info(PDoc *doc,PFont *font,uint32_t code) {
     if(doc->failed)return NULL;
     if(procedure && procedure->has_stream) {
         PType3Shape *first=ds_map_get(&doc->type3_programs,data),*shape=first;
-        while(shape && (memcmp(&shape->matrix,&font->type3_matrix,sizeof(shape->matrix)) || shape->resources!=font->type3_resources))shape=shape->next;
+        while(shape && (memcmp(&shape->matrix,&font->type3_matrix,sizeof(shape->matrix)) || (!shape->independent && shape->resources!=font->type3_resources)))shape=shape->next;
         if(shape) { *glyph=shape->glyph;wx=shape->wx;wy=shape->wy; }
         else {
-            FontShapePath path; font_shape_path_init(&path);
+            FontShapePath path;int independent=0; font_shape_path_init(&path);
             geometry.budget=32768;geometry.path=&path;
-            glyph->decoded=p_type3_outline(doc,font,data,font->type3_matrix,&geometry,&wx,&wy,glyph);
+            glyph->decoded=p_type3_outline(doc,font,data,font->type3_matrix,&geometry,&wx,&wy,glyph,&independent);
             if(glyph->decoded && font_geometry_finish(&geometry,&signature)) {
                 glyph->ink=1;memcpy(glyph->box,signature.f,4*sizeof(double));
-                /* CharProcs describe painting, not Unicode. Use Encoding,
-                 * ToUnicode or explicit nested text; never classify the path. */
+                if(!glyph->unicode && !glyph->text.p) {
+                    glyph->unicode=font_geometry_identify(&signature);
+                    if(glyph->unicode)glyph->source=P_UNICODE_SHAPE;
+                }
             }
             shape=ds_alloc_uninit(&doc->arena,sizeof(*shape));
             if(!shape)return p_error(doc,"out of memory caching Type 3 outline"),NULL;
-            *shape=(PType3Shape){font->type3_matrix,font->type3_resources,*glyph,wx,wy,first};
+            *shape=(PType3Shape){font->type3_matrix,font->type3_resources,*glyph,wx,wy,independent,first};
             if(!ds_map_put(&doc->arena,&doc->type3_programs,data,shape))return NULL;
         }
     }

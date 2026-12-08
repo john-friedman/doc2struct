@@ -252,6 +252,7 @@ static inline int ds_is(Str a, const char *s) { return a.p && ds_eq(a, ds_str(s)
 void *ds_alloc(Arena *, size_t);
 void *ds_alloc_uninit(Arena *, size_t);
 void ds_arena_free(Arena *);
+size_t ds_arena_capacity(const Arena *);
 void ds_pool_clear(ArenaPool *);
 void *ds_push(Arena *, Vec *, size_t);
 int ds_vec_grow(Arena *, Vec *, size_t);

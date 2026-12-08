@@ -32,8 +32,44 @@ jobs:
               assert os.environ['GITHUB_REF_NAME'] == 'v' + version, 'Tag must match DOC2STRUCT_VERSION'
           print('Building doc2struct ' + version)
 
-  wheels:
+  font-runtime:
     needs: version
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            runtime: linux_x86_64
+            args: ""
+          - runner: ubuntu-24.04
+            runtime: linux_arm64
+            args: "--target-cpu arm64"
+          - runner: windows-2022
+            runtime: win_amd64
+            args: ""
+          - runner: macos-15
+            runtime: macos_arm64
+            args: ""
+          - runner: macos-15-intel
+            runtime: macos_x86_64
+            args: ""
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Build pinned font backend
+        run: python build_scripts/build_pdfium_font_copy.py --fetch --jobs 4 ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: font-runtime-${{ matrix.runtime }}
+          path: build/upstream-font-copy/runtime/${{ matrix.runtime }}/
+          if-no-files-found: error
+
+  wheels:
+    needs: [version, font-runtime]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -57,6 +93,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: font-runtime-${{ matrix.runtime }}
+          path: c/vendor/pdfium_font/runtime/${{ matrix.runtime }}
       - uses: pypa/cibuildwheel@v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
@@ -67,7 +107,7 @@ jobs:
           if-no-files-found: error
 
   native:
-    needs: version
+    needs: [version, font-runtime]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -96,6 +136,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          name: font-runtime-${{ matrix.runtime }}
+          path: c/vendor/pdfium_font/runtime/${{ matrix.runtime }}
       - name: Package Linux SDK and CLI on their target architecture
         if: runner.os == 'Linux'
         run: >-
@@ -115,6 +159,7 @@ jobs:
 
   sdist:
     needs: version
+    timeout-minutes: 120
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -162,6 +207,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: native-*
@@ -192,7 +238,7 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" artifacts/* --clobber
           else
-            gh release create "$RELEASE_TAG" --verify-tag --generate-notes artifacts/*
+            gh release create "$RELEASE_TAG" --verify-tag --notes-file release-notes.txt artifacts/*
           fi
 
   publish-pypi:

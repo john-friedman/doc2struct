@@ -55,7 +55,8 @@ class PDFAdapterRules:
     """Native PDF layout policies and exact embedded font metadata recovery.
 
     font_recovery="glyphs" is accepted as a legacy alias for "metadata".
-    The native reader does not recognize glyph outlines against other fonts.
+    Missing labels may also be recovered from verified reference outlines or
+    conservative geometric recognition, with inferred evidence kept separate.
     """
     clip_to_page: bool = DEFAULT_PDF_CLIP_TO_PAGE
     detect_decorations: bool = DEFAULT_PDF_DETECT_DECORATIONS

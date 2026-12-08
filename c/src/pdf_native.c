@@ -26,6 +26,18 @@ static PValue *p_inherited(PDoc *d,PValue *page,const char *name) {
     }
     return NULL;
 }
+static int p_discover_font_resources(PDoc *,PValue *,unsigned);
+static int p_discover_font(PDoc *doc,PValue *value,unsigned depth,int nested) {
+    PValue *font=p_optional_font_object(doc,value,NULL),**entry;unsigned char bytes[1+sizeof(font)];Str key;
+    if(!font)return !doc->failed;
+    bytes[0]='F';memcpy(bytes+1,&font,sizeof(font));key=(Str){(const char *)bytes,sizeof(bytes)};
+    if(ds_map_get(&doc->font_source_seen,key))return nested?p_discover_font_resources(doc,p_get(font,"Resources"),depth+1):1;
+    key=ds_copy(&doc->arena,key);
+    if(!key.p || !ds_map_put(&doc->arena,&doc->font_source_seen,key,font))return p_error(doc,"out of memory discovering font objects");
+    entry=ds_push_uninit(&doc->arena,&doc->font_sources,sizeof(*entry));
+    if(!entry)return p_error(doc,"out of memory discovering fonts");*entry=font;
+    return nested?p_discover_font_resources(doc,p_get(font,"Resources"),depth+1):1;
+}
 static int p_discover_font_resources(PDoc *doc,PValue *resources,unsigned depth) {
     PValue *fonts,*objects,*states;size_t i;Str key;
     if(depth>PDF_MAX_DEPTH)return 1;resources=p_optional_font_object(doc,resources,NULL);
@@ -35,20 +47,14 @@ static int p_discover_font_resources(PDoc *doc,PValue *resources,unsigned depth)
     if(!key.p || !ds_map_put(&doc->arena,&doc->font_source_seen,key,resources))return p_error(doc,"out of memory discovering font resources");
     fonts=p_optional_font_object(doc,p_get(resources,"Font"),NULL);
     if(fonts && fonts->kind==P_DICT)for(i=0;i<fonts->count;i++) {
-        PValue **entry=ds_push_uninit(&doc->arena,&doc->font_sources,sizeof(PValue *));
-        if(!entry)return p_error(doc,"out of memory discovering fonts");*entry=fonts->pairs[i].value;
-        {
-            PValue *font=p_optional_font_object(doc,*entry,NULL);
-            if(font && !p_discover_font_resources(doc,p_get(font,"Resources"),depth+1))return 0;
-        }
+        if(!p_discover_font(doc,fonts->pairs[i].value,depth,1))return 0;
     }
     states=p_optional_font_object(doc,p_get(resources,"ExtGState"),NULL);
     if(states && states->kind==P_DICT)for(i=0;i<states->count;i++) {
         PValue *state=p_optional_font_object(doc,states->pairs[i].value,NULL),*font;
         font=state?p_optional_font_object(doc,p_get(state,"Font"),NULL):NULL;
         if(font && font->kind==P_ARRAY && font->count) {
-            PValue **entry=ds_push_uninit(&doc->arena,&doc->font_sources,sizeof(*entry));
-            if(!entry)return p_error(doc,"out of memory discovering graphics-state fonts");*entry=font->items[0];
+            if(!p_discover_font(doc,font->items[0],depth,0))return 0;
         }
     }
     objects=p_optional_font_object(doc,p_get(resources,"XObject"),NULL);

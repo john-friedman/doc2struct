@@ -35,6 +35,7 @@ static int p_system_catalogue_status(void) { return 0; }
 static int p_system_catalogue_claim(void) { return 0; }
 static void p_system_catalogue_publish(void) { }
 #endif
+#include "pdf_font_reference_cache.h"
 static FILE *p_font_file_open(const char *path) {
 #if defined(_WIN32)
     wchar_t wide[2048];if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,2048))return NULL;return _wfopen(wide,L"rb");
@@ -134,11 +135,15 @@ static PFontProgram *p_named_system_font(PDoc *doc,Str name) {
         bytes=ds_alloc_uninit(&doc->arena,(size_t)end);if(!bytes) { fclose(file);return NULL; }
         if(fread(bytes,1,(size_t)end,file)!=(size_t)end) { fclose(file);continue; }fclose(file);data=(Str){bytes,(size_t)end};
         if(!memcmp(bytes,"ttcf",4))data=font_collection_face(&doc->arena,data,entry->member);
-        if(font_face_open(&doc->arena,data,&reference->face) && font_face_matches_name(&reference->face,name)) {
-            reference->family=key;reference->external=1;reference->system_ready=1;
-break;
+        {
+            PFontReferenceCache *shared=p_reference_font(data);int opened;
+            if(shared)opened=p_reference_bind(doc,reference,shared);
+            else opened=font_face_open(&doc->arena,data,&reference->face);
+            if(opened && font_face_matches_name(&reference->face,name)) {
+                reference->family=key;reference->external=1;reference->system_ready=1;break;
+            }
+            reference->reference_cache=NULL;reference->face.kind=0;
         }
-        reference->face.kind=0;
     }
     if(!ds_map_put(&doc->arena,&doc->system_font_faces,key,reference))return NULL;
     return reference->face.kind?reference:NULL;
@@ -162,33 +167,135 @@ static int p_system_font_gids(PDoc *doc,PFontProgram *target,PFontProgram *refer
     for(gid=1;gid<target->face.count;gid++) {
         const unsigned char *data;size_t bytes;PFontGlyph *a,*b;FontLabel known,other;
         if(!font_outline_bytes(&target->face.outlines,gid,&data,&bytes))return 0;if(!bytes)continue;
-        a=p_program_glyph(doc,target,gid,NULL);b=p_program_glyph(doc,reference,gid,NULL);
+        a=p_program_identity(doc,target,gid);b=p_program_identity(doc,reference,gid);
         if(!p_program_same_glyph(target,a,b) || fabs(a->advance-b->advance)>1e-9)return 0;if(a->status==1)continue;
         known=font_face_label(&target->face,gid);other=font_face_label(&reference->face,gid);
         if(p_label_semantic(known) && p_label_semantic(other) && !font_label_equal(known,other))return 0;present++;
     }
     if(!present || (present<2 && target->face.count<=256))return 0;target->system_gids=1;return 1;
 }
-typedef struct { FontLabel label;unsigned ambiguous; } PReferenceLabel;
+typedef struct PReferenceGlyph PReferenceGlyph;
+struct PReferenceGlyph { FontLabel label;size_t gid;double advance;PReferenceGlyph *next; };
+typedef struct { FontLabel label;unsigned ambiguous;PReferenceGlyph *glyphs; } PReferenceLabel;
+static int p_reference_font_add(PDoc *doc,PFontProgram *reference,size_t gid,FontLabel label,
+                                const uint64_t hash[2],double advance,unsigned variant) {
+    unsigned char bytes[17+sizeof(double)];size_t length=17;Str key;PReferenceLabel *entry;PReferenceGlyph *candidate;
+    bytes[0]=(unsigned char)variant;memcpy(bytes+1,hash,16);
+    if(variant==2) { memcpy(bytes+17,&advance,sizeof(advance));length+=sizeof(advance); }
+    key=(Str){(const char *)bytes,length};entry=ds_map_get(&reference->reference_labels,key);
+    if(entry) { if(!font_label_equal(entry->label,label))entry->ambiguous=1; }
+    else {
+        key=ds_copy(&doc->arena,key);entry=ds_alloc(&doc->arena,sizeof(*entry));
+        if(!key.p || !entry || !ds_map_put(&doc->arena,&reference->reference_labels,key,entry))return p_error(doc,"out of memory indexing reference font mappings");entry->label=label;
+    }
+    for(candidate=entry->glyphs;candidate;candidate=candidate->next)if(candidate->gid==gid)return 1;
+    candidate=ds_alloc_uninit(&doc->arena,sizeof(*candidate));
+    if(!candidate)return p_error(doc,"out of memory retaining reference glyph identities");
+    *candidate=(PReferenceGlyph){label,gid,advance,entry->glyphs};entry->glyphs=candidate;return 1;
+}
 static int p_reference_font_index(PDoc *doc,PFontProgram *reference) {
-    size_t gid;unsigned variant;
-    if(reference->reference_ready)return !doc->failed;reference->reference_ready=1;
+    size_t gid;
+    if(reference->reference_ready)return !doc->failed;
     for(gid=1;gid<reference->face.count;gid++) {
         FontLabel label=font_face_label(&reference->face,gid);PFontGlyph *glyph;
-        if(!p_label_semantic(label))continue;glyph=p_program_glyph(doc,reference,gid,NULL);if(!glyph) { if(doc->failed)return 0;continue; }
-        if(!glyph->has_key)continue;
-        for(variant=0;variant<3;variant++) {
-            unsigned char bytes[17+sizeof(double)];Str key;PReferenceLabel *entry;size_t length=17;
-            if(variant==0 && !glyph->has_controls)continue;
-            bytes[0]=(unsigned char)variant;memcpy(bytes+1,variant==0?glyph->controls:variant==1?glyph->key:glyph->translated,16);
-            if(variant==2) { memcpy(bytes+17,&glyph->advance,sizeof(glyph->advance));length+=sizeof(glyph->advance); }
-            key=(Str){(const char *)bytes,length};entry=ds_map_get(&reference->reference_labels,key);
-            if(entry) { if(!font_label_equal(entry->label,label))entry->ambiguous=1;continue; }
-            key=ds_copy(&doc->arena,key);entry=ds_alloc(&doc->arena,sizeof(*entry));
-            if(!key.p || !entry || !ds_map_put(&doc->arena,&reference->reference_labels,key,entry))return p_error(doc,"out of memory indexing reference font mappings");entry->label=label;
+        if(!p_label_semantic(label))continue;
+        if(reference->face.kind==FONT_FACE_TRUETYPE) {
+            uint64_t hash[2];double advance;
+            /* A Unicode index needs control identities and advances, not the
+             * sampled curves, moments and layout metrics of every full glyph. */
+            if(!p_reference_controls(reference,gid,hash,&advance))continue;
+            if(!p_reference_font_add(doc,reference,gid,label,hash,advance,0))return 0;
+        } else {
+            glyph=p_program_identity(doc,reference,gid);if(!glyph) { if(doc->failed)return 0;continue; }
+            if(glyph->has_key && (!p_reference_font_add(doc,reference,gid,label,glyph->key,glyph->advance,1) ||
+               !p_reference_font_add(doc,reference,gid,label,glyph->translated,glyph->advance,2)))return 0;
         }
     }
+    reference->reference_ready=reference->face.kind==FONT_FACE_TRUETYPE?1:2;return !doc->failed;
+}
+static int p_reference_font_paths(PDoc *doc,PFontProgram *reference,PFontProgram *target,size_t target_gid) {
+    const unsigned char *data;size_t bytes,gid;double width=0,height=0,advance=0;int bounds=0;
+    if(reference->reference_ready==2)return 1;
+    if(target->face.kind==FONT_FACE_TRUETYPE && font_outline_bytes(&target->face.outlines,target_gid,&data,&bytes) && bytes>=10) {
+        double units=target->face.outlines.units;
+        width=((int16_t)font_u16(data+6)-(int16_t)font_u16(data+2))/units;
+        height=((int16_t)font_u16(data+8)-(int16_t)font_u16(data+4))/units;
+        bounds=font_face_advance(&target->face,target_gid,&advance);
+    }
+    for(gid=1;gid<reference->face.count;gid++) {
+        FontLabel label;PFontGlyph *glyph;
+        if(bounds) {
+            double units=reference->face.outlines.units,step;
+            if(!font_outline_bytes(&reference->face.outlines,gid,&data,&bytes) || bytes<10 ||
+               fabs(width-((int16_t)font_u16(data+6)-(int16_t)font_u16(data+2))/units)>1e-8 ||
+               fabs(height-((int16_t)font_u16(data+8)-(int16_t)font_u16(data+4))/units)>1e-8 ||
+               !font_face_advance(&reference->face,gid,&step) || fabs(step-advance)>1e-9)continue;
+        }
+        label=font_face_label(&reference->face,gid);if(!p_label_semantic(label))continue;
+        glyph=p_program_identity(doc,reference,gid);if(!glyph) { if(doc->failed)return 0;continue; }
+        if(glyph->has_key && (!p_reference_font_add(doc,reference,gid,label,glyph->key,glyph->advance,1) ||
+           !p_reference_font_add(doc,reference,gid,label,glyph->translated,glyph->advance,2)))return 0;
+    }
+    if(!bounds)reference->reference_ready=2;
     return !doc->failed;
+}
+/* Renumbered TrueType subsets often preserve glyph order. Verify outlines and
+ * advances against an increasing reference sequence. Forward and
+ * backward bounds retain every possible alignment; only a label shared by all
+ * feasible candidates is transferable. Homoglyphs remain ambiguous otherwise. */
+static int p_system_font_order(PDoc *doc,PFontProgram *target,PFontProgram *reference) {
+    typedef struct { PFontGlyph *glyph;PReferenceLabel *matches;size_t first,last; } Item;
+    Item *items;size_t gid,previous=0,present=0,unmatched=0,next=reference->face.count;
+    if(target->system_order)return target->system_order>0;target->system_order=-1;
+    if(target->face.kind!=FONT_FACE_TRUETYPE || reference->face.kind!=FONT_FACE_TRUETYPE || target->face.count>reference->face.count)return 0;
+    items=ds_alloc(&doc->arena,target->face.count*sizeof(*items));
+    if(!items)return p_error(doc,"out of memory verifying subset font order");
+    for(gid=1;gid<target->face.count;gid++) {
+        PFontGlyph *glyph=p_program_identity(doc,target,gid);PReferenceLabel *matches;PReferenceGlyph *candidate;
+        unsigned char bytes[17+sizeof(double)]={0};Str key={(const char *)bytes,17};size_t first=reference->face.count;
+        if(!glyph) { if(doc->failed)return 0;unmatched++;continue; }
+        if(glyph->status==1)continue;if(!glyph->has_controls) { unmatched++;continue; }
+        memcpy(bytes+1,glyph->controls,16);matches=ds_map_get(&reference->reference_labels,key);
+        if(!matches && glyph->has_key) {
+            if(!p_reference_font_paths(doc,reference,target,gid))return 0;
+            bytes[0]=1;memcpy(bytes+1,glyph->key,16);matches=ds_map_get(&reference->reference_labels,key);
+            if(!matches) {
+                bytes[0]=2;memcpy(bytes+1,glyph->translated,16);memcpy(bytes+17,&glyph->advance,sizeof(double));key.n=sizeof(bytes);
+                matches=ds_map_get(&reference->reference_labels,key);
+            }
+        }
+        if(!matches) { unmatched++;continue; }
+        for(candidate=matches->glyphs;candidate;candidate=candidate->next)
+            if(candidate->gid>previous && candidate->gid<first && fabs(candidate->advance-glyph->advance)<1e-9)first=candidate->gid;
+        if(first==reference->face.count)return 0;
+        items[gid]=(Item){glyph,matches,first,0};previous=first;present++;
+    }
+    /* A different revision may change an individual outline. It supplies no
+     * label or ordering constraint; require agreement for at least 90% of ink. */
+    if(present<3 || present*10<(present+unmatched)*9)return 0;
+    for(gid=target->face.count;--gid;)if(items[gid].glyph) {
+        Item *item=items+gid;PReferenceGlyph *candidate;size_t last=0;
+        for(candidate=item->matches->glyphs;candidate;candidate=candidate->next)
+            if(candidate->gid<next && candidate->gid>last && fabs(candidate->advance-item->glyph->advance)<1e-9)last=candidate->gid;
+        if(!last || last<item->first)return 0;item->last=last;next=last;
+    }
+    target->system_labels=ds_alloc(&doc->arena,target->face.count*sizeof(*target->system_labels));
+    if(!target->system_labels)return p_error(doc,"out of memory retaining verified subset labels");
+    for(gid=1;gid<target->face.count;gid++)if(items[gid].glyph) {
+        Item *item=items+gid;PReferenceGlyph *candidate;FontLabel label={0};int ambiguous=0;
+        for(candidate=item->matches->glyphs;candidate;candidate=candidate->next)if(candidate->gid>=item->first && candidate->gid<=item->last && fabs(candidate->advance-item->glyph->advance)<1e-9) {
+            if(!label.scalar && !label.text.p)label=candidate->label;
+            else if(!font_label_equal(label,candidate->label))ambiguous=1;
+        }
+        if(!ambiguous)target->system_labels[gid]=label;
+        {
+            FontLabel known=font_face_label(&target->face,gid);
+            if(p_label_semantic(known) && p_label_semantic(target->system_labels[gid]) && !font_label_equal(known,target->system_labels[gid])) {
+                target->system_labels=NULL;return 0;
+            }
+        }
+    }
+    target->system_order=1;return 1;
 }
 static FontLabel p_system_font_label(PDoc *doc,PFont *font,size_t target_gid,PFontGlyph *glyph) {
     PFontProgram *reference=p_system_font(doc,font);unsigned variant;
@@ -202,13 +309,45 @@ static FontLabel p_system_font_label(PDoc *doc,PFont *font,size_t target_gid,PFo
      * advance, and never overrides stronger evidence at the original origin.
      * This contains no precomputed glyph bank or guessed Unicode labels. */
     if(!p_reference_font_index(doc,reference))return result;
+    if(p_system_font_order(doc,font->program,reference) && target_gid<font->program->face.count) {
+        FontLabel label=font->program->system_labels[target_gid];if(p_label_semantic(label))return label;
+    }
     for(variant=0;variant<3;variant++) {
         unsigned char bytes[17+sizeof(double)];Str key;PReferenceLabel *entry;size_t length=17;
         if(variant==0 && !glyph->has_controls)continue;
+        if(variant==1 && !p_reference_font_paths(doc,reference,font->program,target_gid))return result;
         bytes[0]=(unsigned char)variant;memcpy(bytes+1,variant==0?glyph->controls:variant==1?glyph->key:glyph->translated,16);
         if(variant==2) { memcpy(bytes+17,&glyph->advance,sizeof(glyph->advance));length+=sizeof(glyph->advance); }
         key=(Str){(const char *)bytes,length};entry=ds_map_get(&reference->reference_labels,key);
         if(entry)return entry->ambiguous?(FontLabel){0}:entry->label;
     }
+    return result;
+}
+/* Renamed subsets can retain a Microsoft symbol code while losing both the
+ * family name and charmap. Try that same encoding position in known symbol
+ * programs, transferring a label only when the complete outline and advance
+ * agree. Candidate names do not identify the embedded font. Conflicting
+ * labels remain private, and only these six encoding families are examined. */
+static FontLabel p_private_symbol_label(PDoc *doc,PFont *font,size_t gid,uint32_t scalar) {
+    static const char *const names[]={"Symbol","Wingdings","Wingdings 2","Wingdings 3","Webdings","ZapfDingbats"};
+    FontLabel result={0};PFontGlyph *glyph;size_t i;
+    if(!font->program || scalar<0xf000 || scalar>0xf0ff)return result;
+    glyph=p_program_identity(doc,font->program,gid);if(!glyph || glyph->status!=2)return result;
+    for(i=0;i<sizeof(names)/sizeof(*names);i++) {
+        PFontProgram *reference=p_named_system_font(doc,(Str){names[i],strlen(names[i])});
+        PFontGlyph *other;FontLabel label;PFont binding={0};size_t candidate;
+        if(!reference)continue;
+        candidate=font_face_symbol_gid(&reference->face,scalar&255);
+        if(!candidate)candidate=font_face_unicode_gid(&reference->face,scalar);
+        if(!candidate || candidate>=reference->face.count)continue;
+        other=p_program_identity(doc,reference,candidate);
+        if(!p_program_same_glyph(font->program,glyph,other) || fabs(glyph->advance-other->advance)>1e-9)continue;
+        binding.program=reference;label=p_binding_private(&binding,candidate,scalar);
+        if(!p_label_semantic(label))label=font_face_label(&reference->face,candidate);
+        if(!p_label_semantic(label))continue;
+        if(p_label_semantic(result) && !font_label_equal(result,label))return (FontLabel){0};
+        result=label;
+    }
+    if(doc->arena.error[0])p_error(doc,"out of memory resolving symbol font");
     return result;
 }

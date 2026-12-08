@@ -12,15 +12,21 @@
 enum { P_GLYPH_DOCUMENT=2,P_GLYPH_VERIFIED_PROGRAM=6,P_GLYPH_NO_MAPPING=7 };
 typedef struct {
     FontLabel recovered;FontGeometrySignature signature;
-    uint64_t key[2],translated[2],controls[2];double advance;unsigned status,has_key,has_signature,source,has_controls;
+    uint64_t key[2],translated[2],controls[2];double advance;unsigned status,has_key,has_signature,source,has_controls,detail;
 } PFontGlyph;
 typedef struct PFontLabelSource PFontLabelSource;
-struct PFontLabelSource { FontLabel label;PFontProgram *program;size_t gid;double advance;PFontLabelSource *next; };
+struct PFontLabelSource { FontLabel label;PFontProgram *program;double advance;PFontLabelSource *next;unsigned ambiguous; };
 
 static PFont *p_font(PDoc *,PValue *);
+#ifdef DS_UPSTREAM_FONTS
+static PFont *p_font_recovery(PDoc *,PValue *);
+#endif
 static int p_font_metadata(PDoc *,PFont *,PValue *);
 static int p_discover_fonts(PDoc *);
 static PFontProgram *p_named_system_font(PDoc *,Str);
+static int p_reference_cached_glyph(PFontProgram *,size_t,PFontGlyph *);
+static void p_reference_save_glyph(PFontProgram *,size_t,const PFontGlyph *);
+static int p_reference_controls(PFontProgram *,size_t,uint64_t [2],double *);
 
 static Str p_font_program_name(Str name) {
     size_t i;
@@ -43,32 +49,43 @@ static Str p_font_family(PDoc *doc,Str name) {
     return (Str){bytes,n};
 }
 static int p_label_semantic(FontLabel label) {
-    size_t i;
-    if(label.scalar&0x80000000u)return 1;
-    if(label.scalar)return font_unicode_scalar(label.scalar) && !font_unicode_private(label.scalar) && label.scalar!=0xfffd && (label.scalar>=32 || p_space(label.scalar));
-    if(!label.text.p || !label.text.n || label.text.n%2)return 0;
-    for(i=0;i<label.text.n;) { uint32_t cp=p_utf16(label.text,&i);if(cp==0xfffd || font_unicode_private(cp) || (cp<32 && !p_space(cp)))return 0; }
-    return 1;
+    return font_label_textual(label);
 }
-static PFontGlyph *p_program_glyph(PDoc *doc,PFontProgram *program,size_t gid,FontShapePath *path) {
+static PFontGlyph *p_program_glyph_read(PDoc *doc,PFontProgram *program,size_t gid,FontShapePath *path,int detail) {
     unsigned char bytes[4]={(unsigned char)(gid>>24),(unsigned char)(gid>>16),(unsigned char)(gid>>8),(unsigned char)gid};
     Str key={(const char *)bytes,4};PFontGlyph *glyph=ds_map_get(&program->glyphs,key);FontGeometry geometry={0};FontShapePath local;
+    int identity_ready=glyph!=NULL,requested_path=path!=NULL;
     if(gid>=program->face.count || !gid)return NULL;
-    if(glyph && !path)return glyph;
+    if(glyph && !path && (!detail || glyph->detail))return glyph;
     if(!glyph) {
         glyph=ds_alloc(&doc->arena,sizeof(*glyph));key=ds_copy(&doc->arena,key);
         if(!glyph || !key.p || !ds_map_put(&doc->arena,&program->glyphs,key,glyph)) { p_error(doc,"out of memory caching font glyph");return NULL; }
     }
-    if(!path)path=&local;font_shape_path_init(path);geometry.path=path;
-    glyph->has_key=glyph->has_signature=0;
+    if(!path && p_reference_cached_glyph(program,gid,glyph)) { identity_ready=1;if(!detail || glyph->detail)return glyph; }
+    if(!path && !identity_ready)path=&local;
+    if(path)font_shape_path_init(path);geometry.path=path;geometry.path_only=!detail;
+    if(!identity_ready || requested_path)glyph->has_key=0;
+    glyph->has_signature=0;
     glyph->status=(unsigned)font_face_outline(&program->face,gid,&geometry,&glyph->advance);
     if(glyph->status==2) {
-        if(program->face.kind==FONT_FACE_TRUETYPE && !glyph->has_controls)
-            glyph->has_controls=font_outline_control_identity(&program->face.outlines,gid,glyph->controls,glyph->controls+1,1048576)==1;
-        glyph->has_key=font_path_identity(path,glyph->key,glyph->translated);
-        glyph->has_signature=font_geometry_finish(&geometry,&glyph->signature);
+        if(program->face.kind==FONT_FACE_TRUETYPE && !glyph->has_controls) {
+            if(program->reference_cache) { double advance;glyph->has_controls=p_reference_controls(program,gid,glyph->controls,&advance); }
+            else glyph->has_controls=font_outline_control_identity(&program->face.outlines,gid,glyph->controls,glyph->controls+1,1048576)==1;
+        }
+        if(!identity_ready || requested_path)glyph->has_key=font_path_identity(path,glyph->key,glyph->translated);
+        if(detail)glyph->has_signature=font_geometry_finish(&geometry,&glyph->signature);
     }
+    glyph->detail=(unsigned)detail;
+    p_reference_save_glyph(program,gid,glyph);
     return glyph;
+}
+static PFontGlyph *p_program_glyph(PDoc *doc,PFontProgram *program,size_t gid,FontShapePath *path) {
+    return p_program_glyph_read(doc,program,gid,path,1);
+}
+/* Matching paths and advances needs neither analytic moments nor extrema.
+ * Compute the richer signature only if a caller actually recognizes a shape. */
+static PFontGlyph *p_program_identity(PDoc *doc,PFontProgram *program,size_t gid) {
+    return p_program_glyph_read(doc,program,gid,NULL,0);
 }
 static int p_program_same_glyph(PFontProgram *target,const PFontGlyph *a,const PFontGlyph *b) {
     (void)target;
@@ -181,15 +198,21 @@ static int p_index_label(PDoc *doc,PFontProgram *program,size_t gid,FontLabel la
     /* Whitespace from a damaged ToUnicode map must never label a painted
      * outline in another subset. Empty glyphs have no path identity anyway. */
     if(label.text.p) { size_t at=0;int ink=0;while(at<label.text.n)if(!p_space(p_utf16(label.text,&at)))ink=1;if(!ink)return 1; }
-    glyph=p_program_glyph(doc,program,gid,NULL);
+    glyph=p_program_identity(doc,program,gid);
     if(!glyph || !glyph->has_key)return !doc->failed;
     for(variant=0;variant<3;variant++) {
         if(variant==2 && !glyph->has_controls)continue;
         bytes[0]=(unsigned char)variant;memcpy(bytes+1,variant==2?glyph->controls:variant?glyph->translated:glyph->key,16);key=(Str){(const char *)bytes,sizeof(bytes)};head=ds_map_get(&doc->font_glyph_labels,key);
-        for(source=head;source;source=source->next)if(source->program==program && source->gid==gid && font_label_equal(source->label,label))break;
+        /* OCR fonts can map thousands of aliases to identical placeholders.
+         * The key already identifies the outline; ranking uses only family
+         * and advance. One conflict flag per program/advance carries all of
+         * that evidence, including duplicate outlines at different glyph IDs. */
+        for(source=head;source;source=source->next)if(source->program==program && source->advance==glyph->advance) {
+            if(!font_label_equal(source->label,label))source->ambiguous=1;break;
+        }
         if(source)continue;source=ds_alloc_uninit(&doc->arena,sizeof(*source));key=ds_copy(&doc->arena,key);
         if(!source || !key.p || !ds_map_put(&doc->arena,&doc->font_glyph_labels,key,source))return p_error(doc,"out of memory indexing font labels");
-        *source=(PFontLabelSource){label,program,gid,glyph->advance,head};
+        *source=(PFontLabelSource){label,program,glyph->advance,head,0};
     }
     return 1;
 }
@@ -204,7 +227,13 @@ static int p_index_program(PDoc *doc,PFontProgram *program) {
 }
 static PFont *p_optional_font(PDoc *doc,PValue *dict) {
     doc2struct_error local={{0}},*saved=doc->error;PFont *font;
-    if(doc->failed)return NULL;doc->error=&local;font=p_font(doc,dict);doc->error=saved;
+    if(doc->failed)return NULL;doc->error=&local;
+#ifdef DS_UPSTREAM_FONTS
+    font=p_font_recovery(doc,dict);
+#else
+    font=p_font(doc,dict);
+#endif
+    doc->error=saved;
     if(doc->failed && !doc->arena.error[0] && !strstr(local.message,"out of memory")) { doc->failed=0;return NULL; }
     if(doc->failed && saved)snprintf(saved->message,sizeof(saved->message),"%s",local.message);return font;
 }
@@ -225,6 +254,7 @@ static int p_index_family(PDoc *doc,PFontProgram *target,int global) {
         if(!font->metadata_ready && !p_font_metadata(doc,font,font->descriptor))return 0;
         if(!font->program || (!global && !ds_eq(font->program->family,family)))continue;
         if(!p_index_program(doc,font->program))return 0;
+        if(font->labels_indexed)continue;font->labels_indexed=1;
         if(!font->composite && !font->type3 && font->encoding_explicit) {
             if(!p_bind_simple(doc,font))return 0;
             for(j=0;j<256;j++) {
@@ -258,9 +288,9 @@ static FontLabel p_document_label_at(PDoc *doc,PFontProgram *target,PFontGlyph *
         /* Alternate vertical positions are common in OpenType glyphs. Transfer
          * a label only within one family at the same advance, with no conflict. */
         if(translate==1 && rank!=3)continue;
-        if(!best.scalar && !best.text.p) { best=source->label;best_rank=rank;ambiguous=0; }
-        else if(rank>best_rank) { best=source->label;best_rank=rank;ambiguous=0; }
-        else if(rank==best_rank && !font_label_equal(best,source->label))ambiguous=1;
+        if(!best.scalar && !best.text.p) { best=source->label;best_rank=rank;ambiguous=source->ambiguous; }
+        else if(rank>best_rank) { best=source->label;best_rank=rank;ambiguous=source->ambiguous; }
+        else if(rank==best_rank && (source->ambiguous || !font_label_equal(best,source->label)))ambiguous=1;
     }
     return ambiguous?(FontLabel){0}:best;
 }
@@ -274,7 +304,7 @@ static FontLabel p_program_label(PDoc *doc,PFont *font,size_t gid) {
     PFontProgram *program=font->program;PFontGlyph *glyph;FontLabel label;
     if(!program || gid>=program->face.count || !gid)return (FontLabel){0};
     label=font_face_label(&program->face,gid);if(p_label_semantic(label))return label;
-    glyph=p_program_glyph(doc,program,gid,NULL);if(!glyph)return (FontLabel){0};
+    glyph=p_program_identity(doc,program,gid);if(!glyph)return (FontLabel){0};
     if(glyph->source)return glyph->recovered;
     if(glyph->status!=2) { glyph->source=P_GLYPH_NO_MAPPING;return (FontLabel){0}; }
     if(!p_index_family(doc,program,0))return (FontLabel){0};label=p_document_label(doc,program,glyph);

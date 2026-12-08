@@ -1,2 +1,5 @@
 # Keep vendored patches reproducible; blank context lines carry a space marker.
 c/vendor/pdfium/text_extraction.patch text eol=lf -whitespace
+c/vendor/pdfium_font/text_extraction.patch text eol=lf -whitespace
+c/vendor/pdfium_font/sources.json text eol=lf
+c/vendor/pdfium_font/upstream/** -text

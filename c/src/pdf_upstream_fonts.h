@@ -37,7 +37,8 @@ static int p_upstream_value(PDoc *doc,Vec *out,PValue *v,unsigned depth) {
     return p_error(doc,"unsupported value in font dictionary");
 }
 static unsigned p_upstream_object(PDoc *doc,PValue *value) {
-    size_t i;if(!value)return 0;for(i=1;i<doc->nxref;i++)if(doc->xref[i].value==value)return (unsigned)i;return 0;
+    unsigned id=value?value->object_id:0;
+    return id && id<doc->nxref && doc->xref[id].value==value?id:0;
 }
 /* Reuse a backend font before parsing the same definition into another object
  * model. Compare every native value, reference target and raw stream byte;
@@ -104,6 +105,12 @@ bound:
     font->type3=info.type3;font->composite=info.composite;font->vertical_mode=info.vertical;
     font->symbolic=(info.flags&4)!=0 && !(info.flags&32);font->space_width=info.space_width;
     font->fixed_bytes=info.composite?0:1;
+    if(!info.composite && !info.type3 && !p_get(font->dict,"ToUnicode")) {
+        PValue *descriptor=p_optional_font_object(doc,p_get(font->dict,"FontDescriptor"),NULL);
+        /* A standard one-byte encoding does not prove that an anonymous
+         * embedded subset retained that encoding's glyph addresses. */
+        font->upstream_verify=p_get(descriptor,"FontFile") || p_get(descriptor,"FontFile2") || p_get(descriptor,"FontFile3");
+    }
     if(info.composite) {
         PValue *encoding=p_field(doc,font->dict,"Encoding");
         if(p_named(encoding,"Identity-H") || p_named(encoding,"Identity-V"))font->fixed_bytes=2;
@@ -145,8 +152,63 @@ static Str p_upstream_type3_stream(PDoc *doc,PFont *font,uint32_t code) {
     if(stream && stream->has_stream && stream->raw.n<=1024*1024)p_optional_font_object(doc,stream,&data);
     return data;
 }
+/* Missing Unicode is a property of a font mapping, not of the printed word.
+ * Recover the backend-selected embedded glyph from metadata or independently
+ * labelled identical outlines. Keep the original glyph and all its metrics. */
+static int p_upstream_recover(PDoc *doc,PFont *font,uint32_t code,DS_FONT_CHARACTER *info,PCharacter *result,int missing,int private_use) {
+    PFont *native;FontLabel label={0};unsigned kind,source=P_UNICODE_REFERENCE;
+    if(!font->type3 && info->glyph<=0)return 1;
+    native=p_optional_font(doc,font->dict);if(!native)return !doc->failed;
+    if(font->type3) {
+        PType3Glyph *glyph;unsigned i;p_type3_resources(doc,native,font->type3_resources);
+        glyph=p_type3_info(doc,native,code);if(!glyph)return !doc->failed;
+        /* The same decoded drawing supplies tight ink bounds. A producer may
+         * declare a huge d1 rectangle for every glyph, defeating grouping and
+         * overprint checks. Retain the backend advance and reuse actual ink. */
+        if(glyph->decoded && glyph->ink) {
+            for(i=0;i<4;i++)if(!(fabs(glyph->box[i])<=1e6))break;
+            if(i==4)for(i=0;i<4;i++)info->box[i]=(int)(i<2?floor(glyph->box[i]*1000):ceil(glyph->box[i]*1000));
+        }
+        label=(FontLabel){glyph->unicode,glyph->text};source=glyph->source;
+        goto recovered;
+    }
+    if(!missing && !private_use && !info->raw_code_fallback && native->simple_names && code<256 && native->simple_names[code].p &&
+       p_label_semantic(font_name_label(&doc->arena,native->simple_names[code])))return 1;
+    if(!native->metadata_ready && !p_font_metadata(doc,native,native->descriptor))return 0;
+    if(private_use) {
+        label=p_binding_private(native,(size_t)info->glyph,result->unicode);
+        if(p_label_semantic(label)) { source=P_UNICODE_ENCODING;goto recovered; }
+    }
+    if(!native->program || native->program->external)return 1;
+    kind=native->program->face.kind;
+    if(kind!=FONT_FACE_TRUETYPE && kind!=FONT_FACE_CFF && kind!=FONT_FACE_SFNT)return 1;
+    label=p_program_label(doc,native,(size_t)info->glyph);if(doc->failed)return 0;
+    if(!p_label_semantic(label) && private_use) {
+        label=p_private_symbol_label(doc,native,(size_t)info->glyph,result->unicode);
+        if(doc->failed)return 0;
+    }
+    if(!p_label_semantic(label) && (info->raw_code_fallback || missing)) {
+        PFontGlyph *glyph=p_program_glyph(doc,native->program,(size_t)info->glyph,NULL);
+        if(doc->failed)return 0;
+        if(glyph && glyph->has_signature) {
+            uint32_t cp=font_geometry_identify(&glyph->signature);
+            if(cp) { label=(FontLabel){cp,{0}};source=P_UNICODE_SHAPE; }
+        }
+    }
+recovered:
+    if(!p_label_semantic(label))return 1;
+    if(label.scalar&0x80000000u) {
+        unsigned char bytes[6];size_t i,n=0;
+        for(i=0;i<3;i++) { unsigned c=(label.scalar>>(16-8*i))&255;if(c) { bytes[n++]=0;bytes[n++]=(unsigned char)c; } }
+        label.text=ds_copy(&doc->arena,(Str){(const char *)bytes,n});label.scalar=0;
+        if(!label.text.p)return p_error(doc,"out of memory recovering font ligature");
+    }
+    if(!info->raw_code_fallback && result->unicode==label.scalar && ds_eq(result->text,label.text))return 1;
+    result->unicode=label.scalar;result->text=label.text;result->source=source;
+    return 1;
+}
 static int p_upstream_character(PDoc *doc,PFont *font,uint32_t code,PCharacter *result) {
-    uint16_t local[256],*units=local;DS_FONT_CHARACTER info;size_t n,i;PCharacter *cached=NULL;uint32_t scalar=0;
+    uint16_t local[256],*units=local;DS_FONT_CHARACTER info;size_t n,i;PCharacter *cached=NULL;uint32_t scalar=0;int blank=0,missing,private_use;
     if(code<65536) {
         PCharacter **page=p_upstream_cache(font)->characters+(code>>8);if(!*page) { *page=ds_alloc(&doc->arena,256*sizeof(**page));if(!*page)return p_error(doc,"out of memory caching upstream characters"); }
         cached=*page+(code&255);if(cached->ready) { *result=*cached;return 1; }
@@ -167,13 +229,24 @@ static int p_upstream_character(PDoc *doc,PFont *font,uint32_t code,PCharacter *
         char *text=ds_alloc_uninit(&doc->arena,n*2);if(!text)return p_error(doc,"out of memory retaining upstream Unicode");
         for(i=0;i<n;i++) { text[2*i]=(char)(units[i]>>8);text[2*i+1]=(char)units[i]; }result->text=(Str){text,n*2};
     }
+    /* Missing mappings, replacement-only sequences and C1 control scalars
+     * are not authoritative text. Mixed sequences retain their supplied
+     * characters rather than replacing a whole sequence to repair one unit. */
+    missing=!n || (scalar>=0x80 && scalar<=0x9f);
+    if(n) { for(i=0;i<n && units[i]==0xfffd;i++);if(i==n)missing=1; }
     /* An unmapped blank glyph can use a control code in a subset font. Its
      * positive advance still separates words. Preserve that separation before
      * filtering controls, without guessing the identity of painted glyphs. */
-    if(info.raw_code_fallback && info.glyph>=0 && info.width>0 &&
-       info.box[0]==0 && info.box[1]==0 && info.box[2]==0 && info.box[3]==0)scalar=32;
-    result->unicode=scalar;result->source=info.raw_code_fallback?P_UNICODE_UNRESOLVED:P_UNICODE_DECLARED;
-    result->ready=1u|(p_space(scalar)?4u:0u);result->upstream=info;
+    if((info.raw_code_fallback || missing || font_unicode_private(scalar)) && (info.glyph>=0 || font->type3) && info.width>0 &&
+       info.box[0]==0 && info.box[1]==0 && info.box[2]==0 && info.box[3]==0) { scalar=32;result->text=(Str){0};blank=1; }
+    private_use=font_unicode_private(scalar);
+    result->unicode=scalar;result->source=info.raw_code_fallback || missing?P_UNICODE_UNRESOLVED:private_use?P_UNICODE_PRIVATE:P_UNICODE_DECLARED;
+    /* Private-use values need the font's own encoding. Replace them only with
+     * verified encodings or labelled outlines; shape guesses remain limited to missing
+     * mappings above. Preserve a private symbol when no such evidence exists. */
+    if((info.raw_code_fallback || font->upstream_verify || missing || private_use) &&
+       !blank && !p_upstream_recover(doc,font,code,&info,result,missing,private_use))return 0;
+    result->ready=1u|(p_space(result->unicode)?4u:0u);result->upstream=info;
     if(!p_character_normalize(doc,result))return 0;
     if(!result->text.p)result->ink_utf8_bytes=(unsigned)pdf_utf8((unsigned char *)&result->ink_utf8,result->unicode);
     if(cached)*cached=*result;return 1;

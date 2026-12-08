@@ -10,7 +10,7 @@ readme = "readme.md"
 requires-python = ">=3.10"
 authors = [{name = "John Friedman"}]
 license = "MIT"
-license-files = ["LICENSE", "c/vendor/pcre2/LICENCE.md", "c/vendor/miniz/LICENSE", "c/vendor/libdeflate/COPYING", "c/vendor/tiny-aes/unlicense.txt", "c/vendor/pdf_fonts/LICENSE", "c/vendor/pdf_fonts/Liberation.txt", "c/vendor/pdf_fonts/OpenSans.txt", "c/vendor/pdf_fonts/Carlito.txt", "c/vendor/pdf_fonts/NotoSansSymbols2.txt", "c/vendor/pdf_fonts/Adobe-CMaps.txt", "c/vendor/pdf_fonts/Adobe-AGL.txt", "c/vendor/pdf_fonts/FreeType.txt", "c/vendor/pdf_fonts/PDFium-Base14.txt", "c/vendor/pdf_fonts/Adobe-PredefinedCMaps.txt"]
+license-files = ["LICENSE", "c/vendor/pcre2/LICENCE.md", "c/vendor/miniz/LICENSE", "c/vendor/libdeflate/COPYING", "c/vendor/tiny-aes/unlicense.txt", "c/vendor/pdf_fonts/LICENSE", "c/vendor/pdf_fonts/Liberation.txt", "c/vendor/pdf_fonts/OpenSans.txt", "c/vendor/pdf_fonts/Carlito.txt", "c/vendor/pdf_fonts/NotoSansSymbols2.txt", "c/vendor/pdf_fonts/Adobe-CMaps.txt", "c/vendor/pdf_fonts/Adobe-AGL.txt", "c/vendor/pdf_fonts/FreeType.txt", "c/vendor/pdf_fonts/PDFium-Base14.txt", "c/vendor/pdf_fonts/Adobe-PredefinedCMaps.txt", "c/vendor/pdfium_font/LICENSE", "c/vendor/pdfium_font/upstream/freetype/LICENSE.TXT"]
 classifiers = [
   "Programming Language :: C",
   "Programming Language :: Python :: 3",
@@ -30,8 +30,8 @@ cmake.build-type = "Release"
 wheel.packages = ["python/src/doc2struct"]
 wheel.exclude = ["**/__pycache__/**"]
 install.components = ["python"]
-sdist.include = ["/CMakeLists.txt", "/LICENSE", "/c/**", "/presets/*.json", "/python/native/*.c", "/python/src/doc2struct/**/*.py", "/build_scripts/generate_presets.py", "/build_scripts/generate_pdf_fonts.py", "/build_scripts/generate_pdf_font_encodings.py", "/build_scripts/generate_pdf_legacy_symbols.py", "/build_scripts/generate_pdf_composition.py", "/build_scripts/generate_pdf_base14.py", "/build_scripts/generate_pdf_predefined_cmaps.py", "/build_scripts/generate_pdf_cmaps.py", "/build_scripts/generate_pdf_fingerprints.py", "/build_scripts/pdf_geometry.py", "/build_scripts/generate_unicode_index.py", "/build_scripts/package_native.py", "/build_scripts/repair_wheel.py", "/build_scripts/smoke_release.py"]
-sdist.exclude = ["build/**", "dist/**", "python/_native_source/**", "python/build/**", "**/__pycache__/**", "*.egg-info/**", "testing/**", "data/**", "image.png"]
+sdist.include = ["/CMakeLists.txt", "/LICENSE", "/release-notes.txt", "/c/**", "/presets/*.json", "/python/native/*.c", "/python/src/doc2struct/**/*.py", "/build_scripts/*.py"]
+sdist.exclude = ["build/**", "dist/**", "python/_native_source/**", "python/build/**", "c/vendor/pdfium_font/runtime/**", "**/__pycache__/**", "*.egg-info/**", "testing/**", "data/**", "image.png", "benchmarks/**"]
 
 [tool.scikit-build.cmake.define]
 DOC2STRUCT_BUILD_PYTHON = "ON"

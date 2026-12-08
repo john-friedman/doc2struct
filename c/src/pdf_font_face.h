@@ -1,6 +1,7 @@
 /* A face is an embedded font program, independent of a PDF font dictionary.
  * Metadata is immutable after loading. Inferred labels live in the PDF font
- * resolver, never in these cmap/name arrays. All readers use document memory. */
+ * resolver, never in these cmap/name arrays. Embedded faces use document
+ * memory; shared installed references own their immutable storage. */
 #include "pdf_font_type1.h"
 #include "pdf_font_cid_type1.h"
 #include "pdf_font_legacy_symbols.h"
@@ -48,7 +49,7 @@ static int font_label_equal(FontLabel a,FontLabel b) {
 static int font_label_textual(FontLabel label) {
     size_t i=0;
     if(label.scalar&0x80000000u)return 1;
-    if(label.scalar)return font_unicode_scalar(label.scalar) && !font_unicode_private(label.scalar) && label.scalar!=0xfffd && (label.scalar>=32 || (label.scalar>=9 && label.scalar<=13));
+    if(label.scalar)return font_unicode_scalar(label.scalar) && !font_unicode_private(label.scalar) && label.scalar!=0xfffd && !(label.scalar>=0x80 && label.scalar<=0x9f) && (label.scalar>=32 || (label.scalar>=9 && label.scalar<=13));
     if(!label.text.p || !label.text.n || label.text.n%2)return 0;
     while(i<label.text.n) {
         uint32_t cp=font_u16((const unsigned char *)label.text.p+i);i+=2;
@@ -56,7 +57,7 @@ static int font_label_textual(FontLabel label) {
             uint32_t low;if(i==label.text.n)return 0;low=font_u16((const unsigned char *)label.text.p+i);i+=2;
             if(low<0xdc00 || low>0xdfff)return 0;cp=0x10000+((cp-0xd800)<<10)+low-0xdc00;
         }
-        if(!font_unicode_scalar(cp) || font_unicode_private(cp) || cp==0xfffd || (cp<32 && !(cp>=9 && cp<=13)))return 0;
+        if(!font_unicode_scalar(cp) || font_unicode_private(cp) || cp==0xfffd || (cp>=0x80 && cp<=0x9f) || (cp<32 && !(cp>=9 && cp<=13)))return 0;
     }return 1;
 }
 static FontLabel font_name_label(Arena *arena,Str name) {
@@ -93,7 +94,7 @@ static FontLabel font_face_label(const FontFace *face,size_t gid) {
 }
 static int font_face_set_label(FontFace *face,size_t gid,FontLabel label) {
     if(!label.scalar && !label.text.p)return 1;
-    if(!gid || gid>=face->count || (face->unicode[gid] && (!font_unicode_private(face->unicode[gid]) || font_unicode_private(label.scalar))) || (face->texts && face->texts[gid].p))return 1;
+    if(!gid || gid>=face->count || (face->unicode[gid] && (font_label_textual((FontLabel){face->unicode[gid],{0}}) || font_unicode_private(label.scalar))) || (face->texts && face->texts[gid].p))return 1;
     if(label.text.p) {
         if(!face->texts)face->texts=ds_alloc(face->arena,face->count*sizeof(Str));
         if(!face->texts)return 0;face->texts[gid]=label.text;
