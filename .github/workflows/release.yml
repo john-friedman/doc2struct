@@ -6,6 +6,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      font_runtime_run:
+        description: "Optional same-repository run supplying matching pinned font artifacts"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -65,9 +70,18 @@ jobs:
         with:
           path: build/upstream-font-copy/runtime/${{ matrix.runtime }}
           key: font-v1-${{ matrix.runtime }}-${{ hashFiles('build_scripts/build_pdfium_font_copy.py', 'c/vendor/pdfium_font/bridge.*', 'c/vendor/pdfium_font/font_type3_metrics.h', 'c/vendor/pdfium_font/text_mode.h', 'c/vendor/pdfium_font/text_extraction.patch', 'c/vendor/pdfium_font/sources.json') }}
+      - uses: actions/download-artifact@v4
+        if: steps.font-cache.outputs.cache-hit != 'true' && inputs.font_runtime_run != ''
+        with:
+          name: font-runtime-${{ matrix.runtime }}
+          path: build/upstream-font-copy/runtime/${{ matrix.runtime }}
+          run-id: ${{ inputs.font_runtime_run }}
+          github-token: ${{ github.token }}
       - name: Build pinned font backend
-        if: steps.font-cache.outputs.cache-hit != 'true'
+        if: steps.font-cache.outputs.cache-hit != 'true' && inputs.font_runtime_run == ''
         run: python build_scripts/build_pdfium_font_copy.py --fetch --jobs 4 ${{ matrix.args }}
+      - name: Verify backend inputs, platform and checksum
+        run: python build_scripts/font_runtime.py --platform ${{ matrix.runtime }} --output build/upstream-font-copy/runtime/${{ matrix.runtime }} --check-only
       - uses: actions/upload-artifact@v4
         with:
           name: font-runtime-${{ matrix.runtime }}
