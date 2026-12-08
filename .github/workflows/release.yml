@@ -60,7 +60,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - uses: actions/cache@v4
+        id: font-cache
+        with:
+          path: build/upstream-font-copy/runtime/${{ matrix.runtime }}
+          key: font-v1-${{ matrix.runtime }}-${{ hashFiles('build_scripts/build_pdfium_font_copy.py', 'c/vendor/pdfium_font/bridge.*', 'c/vendor/pdfium_font/font_type3_metrics.h', 'c/vendor/pdfium_font/text_mode.h', 'c/vendor/pdfium_font/text_extraction.patch', 'c/vendor/pdfium_font/sources.json') }}
       - name: Build pinned font backend
+        if: steps.font-cache.outputs.cache-hit != 'true'
         run: python build_scripts/build_pdfium_font_copy.py --fetch --jobs 4 ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         with:
@@ -171,7 +177,7 @@ jobs:
       - name: Build and exercise a wheel from the isolated source archive
         shell: bash
         run: |
-          mkdir build/source-check
+          mkdir -p build/source-check
           tar -xzf dist/doc2struct-*.tar.gz -C build/source-check --strip-components=1
           python -m pip install ./build/source-check
           python build_scripts/smoke_release.py --python
