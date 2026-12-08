@@ -199,8 +199,6 @@ def main():
         'source_set("fpdfsdk") {\n  sources = [\n    "bridge.cpp",\n    "bridge.h",')
     replace(SOURCE/'BUILD.gn','component("pdfium") {','shared_library("pdfium") {')
     build_gn=SOURCE/'BUILD.gn'
-    build_gn.write_text(build_gn.read_text().replace(
-        'shared_library("pdfium") {\n  output_name = "doc2struct_fonts"\n','shared_library("pdfium") {\n'))
     replace(build_gn,'  output_name = "pdfium"','  output_name = "doc2struct_fonts"')
     replace(SOURCE/'BUILD.gn','config("pdfium_public_config") {\n  defines = []',
         'config("pdfium_public_config") {\n  defines = [ "FPDF_SHARED_LIBRARY" ]')
