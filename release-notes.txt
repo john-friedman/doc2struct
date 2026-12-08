@@ -1,3 +1,5 @@
+doc2struct 0.1.10
+
 PDF font backend release integration
 
 The default PDF parser now uses the pinned PDFium/FreeType font backend already

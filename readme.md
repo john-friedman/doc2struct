@@ -522,16 +522,14 @@ It should be fairly easy to add new adapters for different modalities. OCR -> in
 
 ## Benchmarks
 
-> Note: since this benchmark was first run, performance has been increased by ~50% on x86.
-
-| data | type | size | time | throughput |
-|---|---|---|---|---|
-| Every 2025 10-K and 10-K/A | html | 19,085.105 MB | 39,962 ms | 477.6 MB/s |
-| Every 2020 8-K and 8-K/A | html | 2,765.038 MB | 12,474 ms | 221.7 MB/s |
-| Every 10-K, 10-Q, 8-K as well as /A for MSFT | html | 288.175 MB | 514 ms | 560.7 MB/s |
-| 100 10-K and 10-K/A PDFs | pdf | 213.225 MB | 8,520 ms | 25 MB/s |
-| 1,000 pre-2000 filing documents | partial SGML | 36.957 MB | 898 ms | 41.2 MB/s |
-| 1,000 pre-2000 filing documents | text | 36.957 MB | 590 ms | 62.7 MB/s |
+| Data | Type | Size | Time | Throughput |
+| :--- | :--- | ---: | ---: | ---: |
+| Every 2025 10-K and 10-K/A | HTML | 19,085.105 MB | 33,348 ms | **572.3 MB/s** |
+| Every 2020 8-K and 8-K/A | HTML | 2,765.276 MB | 9,441 ms | **292.9 MB/s** |
+| Every MSFT 10-K, 10-Q, 8-K and /A | HTML | 294.059 MB | 531 ms | **553.7 MB/s** |
+| 100 10-K and 10-K/A PDFs | PDF | 667.581 MB | 4,926 ms | **135.5 MB/s** |
+| 1,000 pre-2000 filing documents | Partial SGML | 116.515 MB | 2,174 ms | **53.6 MB/s** |
+| 1,000 pre-2000 filing documents | Text | 116.515 MB | 1,537 ms | **75.8 MB/s** |
 
 Every 2025 10-K and 10-K/A is about 19,085,104,953 characters or about ~5 billion tokens. 
 
