@@ -30,12 +30,13 @@ cmake.build-type = "Release"
 wheel.packages = ["python/src/doc2struct"]
 wheel.exclude = ["**/__pycache__/**"]
 install.components = ["python"]
-sdist.include = ["/CMakeLists.txt", "/LICENSE", "/release-notes.txt", "/c/**", "/presets/*.json", "/python/native/*.c", "/python/src/doc2struct/**/*.py", "/build_scripts/*.py"]
+sdist.include = ["/CMakeLists.txt", "/LICENSE", "/c/**", "/presets/*.json", "/python/native/*.c", "/python/src/doc2struct/**/*.py", "/build_scripts/*.py"]
 sdist.exclude = ["build/**", "dist/**", "python/_native_source/**", "python/build/**", "c/vendor/pdfium_font/runtime/**", "**/__pycache__/**", "*.egg-info/**", "testing/**", "data/**", "image.png", "benchmarks/**"]
 
 [tool.scikit-build.cmake.define]
 DOC2STRUCT_BUILD_PYTHON = "ON"
 DOC2STRUCT_BUILD_CLI = "OFF"
+DOC2STRUCT_PORTABLE_CPU = "ON"
 
 [[tool.scikit-build.overrides]]
 if.platform-system = "^darwin$"

@@ -522,14 +522,16 @@ It should be fairly easy to add new adapters for different modalities. OCR -> in
 
 ## Benchmarks
 
-| Data | Type | Size | Time | Throughput |
-| :--- | :--- | ---: | ---: | ---: |
-| Every 2025 10-K and 10-K/A | HTML | 19,085.105 MB | 33,348 ms | **572.3 MB/s** |
-| Every 2020 8-K and 8-K/A | HTML | 2,765.276 MB | 9,441 ms | **292.9 MB/s** |
-| Every MSFT 10-K, 10-Q, 8-K and /A | HTML | 294.059 MB | 531 ms | **553.7 MB/s** |
-| 100 10-K and 10-K/A PDFs | PDF | 667.581 MB | 4,926 ms | **135.5 MB/s** |
-| 1,000 pre-2000 filing documents | Partial SGML | 116.515 MB | 2,174 ms | **53.6 MB/s** |
-| 1,000 pre-2000 filing documents | Text | 116.515 MB | 1,537 ms | **75.8 MB/s** |
+Most optimization occured on Intel i7-14650HX. We thank [Daytona](https://www.daytona.io/) for credits allowing us to test other chips.
+
+| Data | Type | Size | Intel i7-14650HX | Apple M4 Pro | AMD Zen 5 | Intel Granite Rapids | ARM Neoverse V2 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Every 2025 10-K and 10-K/A | HTML | 19,085.105 MB | 572.3 MB/s | 1,225.3 MB/s | 1,002.8 MB/s | 714.3 MB/s | 700.4 MB/s |
+| Every 2020 8-K and 8-K/A | HTML | 2,765.276 MB | 292.9 MB/s | 585.0 MB/s | 449.6 MB/s | 351.2 MB/s | 356.3 MB/s |
+| Every MSFT 10-K, 10-Q, 8-K and /A | HTML | 294.059 MB | 553.7 MB/s | 1,269.5 MB/s | 1,150.9 MB/s | 868.6 MB/s | 765.6 MB/s |
+| 100 10-K and 10-K/A PDFs | PDF | 667.581 MB | 135.5 MB/s | 155.8 MB/s | 203.5 MB/s | 160.9 MB/s | 148.8 MB/s |
+| 1,000 pre-2000 filing documents | Partial SGML | 116.515 MB | 53.6 MB/s | 99.4 MB/s | 88.8 MB/s | 66.9 MB/s | 70.5 MB/s |
+| 1,000 pre-2000 filing documents | Text | 116.515 MB | 75.8 MB/s | 156.2 MB/s | 122.6 MB/s | 93.7 MB/s | 97.4 MB/s |
 
 Every 2025 10-K and 10-K/A is about 19,085,104,953 characters or about ~5 billion tokens. 
 

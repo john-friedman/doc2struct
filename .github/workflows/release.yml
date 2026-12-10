@@ -261,7 +261,7 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" artifacts/* --clobber
           else
-            gh release create "$RELEASE_TAG" --verify-tag --notes-file release-notes.txt artifacts/*
+            gh release create "$RELEASE_TAG" --verify-tag --notes "" artifacts/*
           fi
 
   publish-pypi:

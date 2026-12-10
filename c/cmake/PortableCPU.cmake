@@ -1,0 +1,47 @@
+include_guard(GLOBAL)
+
+option(DOC2STRUCT_PORTABLE_CPU "Use portable CPU targets instead of build-host instruction sets" ON)
+
+# Keep these flags private: an installed SDK must not change its consumer's CPU
+# options. Apply them to final binaries too, since LTO generates code at link time.
+function(doc2struct_portable_cpu target)
+    if(NOT DOC2STRUCT_PORTABLE_CPU)
+        return()
+    endif()
+
+    set(arch "${CMAKE_SYSTEM_PROCESSOR}")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        if(CMAKE_OSX_ARCHITECTURES MATCHES ";")
+            message(FATAL_ERROR "Portable releases must be built separately for each macOS architecture")
+        endif()
+        set(arch "${CMAKE_OSX_ARCHITECTURES}")
+    elseif(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID)
+        set(arch "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+    endif()
+    string(TOLOWER "${arch}" arch)
+
+    set(flags)
+    if(arch MATCHES "^(x86_64|amd64|x64)$")
+        if(MSVC)
+            set(flags /arch:SSE2)
+        elseif(CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+            set(flags -march=x86-64 -mtune=generic)
+        endif()
+    elseif(arch MATCHES "^(aarch64|arm64)$")
+        if(APPLE AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+            # M1 is the oldest supported Apple Silicon CPU, not the CI host.
+            set(flags -mcpu=apple-m1)
+        elseif(NOT MSVC AND CMAKE_C_COMPILER_ID MATCHES "^(GNU|Clang)$")
+            set(flags -march=armv8-a -mtune=generic)
+        endif()
+    endif()
+
+    if(flags)
+        target_compile_options(${target} PRIVATE ${flags})
+        get_target_property(kind ${target} TYPE)
+        if(NOT MSVC AND NOT kind STREQUAL "STATIC_LIBRARY")
+            target_link_options(${target} PRIVATE ${flags})
+        endif()
+        message(STATUS "${target}: portable CPU options: ${flags}")
+    endif()
+endfunction()
