@@ -9,6 +9,7 @@ typedef union {
     void *pointer;
     uint64_t integer;
 } Alignment;
+#define ARENA_BLOCK_SIZE 65536
 struct Block {
     Block *next;
     size_t used, cap;
@@ -41,7 +42,7 @@ void *ds_alloc_uninit(Arena *a, size_t n) {
         goto oom;
     n = (n + align - 1) / align * align;
     if (!b || n > b->cap - b->used) {
-        cap = n > 65536 ? n : 65536;
+        cap = n > ARENA_BLOCK_SIZE ? n : ARENA_BLOCK_SIZE;
         b = pool_take(a->pool, cap);
         if (b)
             cap = b->cap;
@@ -92,6 +93,14 @@ void ds_arena_free(Arena *a) {
     }
     a->blocks = NULL;
 }
+/* Reuse a single small block across consecutive small tables. */
+void ds_arena_reset(Arena *a) {
+    Block *b = a->blocks;
+    if (b && !b->next && b->cap == ARENA_BLOCK_SIZE)
+        b->used = 0;
+    else
+        ds_arena_free(a);
+}
 void ds_pool_clear(ArenaPool *pool) {
     Block *block = pool->blocks;
     while (block) {
@@ -102,6 +111,57 @@ void ds_pool_clear(ArenaPool *pool) {
     pool->blocks = NULL;
     pool->bytes = 0;
 }
+/* Only relocate a block if this array owns all of it. Small allocations
+ * and larger pooled blocks may share storage with other live objects. */
+static Block **owned_block(Arena *a, Vec *v, size_t width) {
+    Block **link;
+    size_t bytes = v->cap * width;
+    if (bytes < ARENA_BLOCK_SIZE)
+        return NULL;
+    for (link = &a->blocks; *link; link = &(*link)->next) {
+        Block *b = *link;
+        if (b->data == v->p && b->cap == bytes && b->used == bytes)
+            return link;
+    }
+    return NULL;
+}
+
+void ds_release_owned(Arena *a, Vec *v, size_t width) {
+    Block **link = owned_block(a, v, width);
+    if (link) {
+        Block *b = *link;
+        *link = b->next;
+        free(b);
+    }
+    *v = (Vec){0};
+}
+
+void *ds_push_owned(Arena *a, Vec *v, size_t width) {
+    if (v->n == v->cap) {
+        Block **link = owned_block(a, v, width);
+        if (link) {
+            size_t bytes = v->cap * width;
+            Block *b;
+            if (a->error[0]) return NULL;
+            if (bytes > (SIZE_MAX - sizeof(Block)) / 2) {
+                snprintf(a->error, sizeof(a->error), "array too large");
+                return NULL;
+            }
+            b = realloc(*link, sizeof(Block) + bytes * 2);
+            if (!b) {
+                snprintf(a->error, sizeof(a->error), "out of memory");
+                return NULL;
+            }
+            *link = b;
+            b->used = b->cap = bytes * 2;
+            v->p = b->data;
+            v->cap *= 2;
+        } else if (!ds_vec_grow(a, v, width))
+            return NULL;
+    }
+    return (char *)v->p + v->n++ * width;
+}
+
 int ds_vec_grow(Arena *a, Vec *v, size_t width) {
     size_t cap = v->cap ? v->cap * 2 : 16;
     void *p;
@@ -355,6 +415,7 @@ int ds_append_hrefs(Document *d, Vec **target, const Vec *source) {
 void ds_document_free(Document *d) {
     if (d->match)
         pcre2_match_data_free(d->match);
+    ds_arena_free(&d->table_scratch);
     ds_arena_free(&d->arena);
     memset(d, 0, sizeof(*d));
 }

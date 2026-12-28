@@ -861,7 +861,7 @@ static int protected_wrap_heading(Document *d,const Rules *r,Line *line) {
 }
 /* Join adapter continuations marked by geometry, before heading inference. */
 static int wrapped_lines(Document *d,const Rules *r,Vec *lines) {
-    Line *all=lines->p;Vec out={0};size_t i,j,k;
+    Line *all=lines->p;size_t i,j,k,kept=0;
     if(!r->join_wrapped_lines)return 1;
     for(i=0;i<lines->n;i=j) {
         Line line=all[i];size_t count=line.nitems;
@@ -894,9 +894,9 @@ static int wrapped_lines(Document *d,const Rules *r,Vec *lines) {
             }
             line.items=items;line.nitems=n;line.text_view=NULL;
         }
-        if(!append_line(d,&out,line))return 0;
+        all[kept++]=line;
     }
-    *lines=out;return !d->arena.error[0];
+    lines->n=kept;return !d->arena.error[0];
 }
 static int compare_offset(const void *a, const void *b) {
     size_t x = *(const size_t *)a, y = *(const size_t *)b;
@@ -1263,6 +1263,9 @@ static int layout_tables(Document *d, const Rules *r, Vec *lines) {
     size_t i;
     if (!r->unwrap_layout || !r->nheaders)
         return 1;
+    for (i = 0; i < lines->n; i++)
+        if (all[i].matrix.nr && all[i].ntable_cells) break;
+    if (i == lines->n) return 1;
     for (i = 0; i < lines->n; i++) {
         Line source = all[i];
         Vec proposed = {0};
@@ -1349,9 +1352,10 @@ static int layout_tables(Document *d, const Rules *r, Vec *lines) {
     return !d->arena.error[0];
 }
 static Row *add_row(Document *d, size_t level, Str type, Str klass) {
-    Row *r = ds_push(&d->arena, &d->rows, sizeof(Row));
+    Row *r = ds_push_uninit(&d->arena, &d->rows, sizeof(Row));
     if (!r)
         return NULL;
+    *r = (Row){0};
     r->level = level;
     r->type = type;
     r->klass = klass;
@@ -1364,6 +1368,17 @@ static int build(Document *d, Vec *lines) {
     int *p;
     size_t i, j;
     Row *r;
+    /* Usually one row per line. Reserve once, retaining arena semantics for
+     * any extra image rows and for callers holding previous row views. */
+    if (!d->rows.cap && lines->n >= 256) {
+        if (lines->n > SIZE_MAX / sizeof(Row)) {
+            snprintf(d->arena.error, sizeof(d->arena.error), "too many rows");
+            return 0;
+        }
+        d->rows.p = ds_alloc_uninit(&d->arena, lines->n * sizeof(Row));
+        if (!d->rows.p) return 0;
+        d->rows.cap = lines->n;
+    }
     /* Retain the virtual root for nesting without emitting a source row. */
     p = ds_push(&d->arena, &stack, sizeof(int));
     if (!p)
@@ -1700,9 +1715,18 @@ int ds_standardize(Document *d, const Rules *r) {
     d->collect_hrefs = r->collect_hrefs;
     d->preserve_styles = r->preserve_styles;
     d->join_wrapped_lines = r->join_wrapped_lines;
-    return (d->flow || group(d, &lines)) && normalize_tokens(d,r,&lines) && layout_tables(d, r, &lines) && ds_lists(d, &lines) &&
-           wrapped_lines(d, r, &lines) && clean(d, r, &lines) && split_headings(d, r, &lines) && split(d, r, &lines) &&
-           classify(d, r, &lines) && build(d, &lines) && ds_list_continuations(d, r) && ds_list_blocks(d) &&
+    if ((!d->flow && !group(d, &lines)) || !normalize_tokens(d,r,&lines) ||
+        !layout_tables(d, r, &lines) || !ds_lists(d, &lines) ||
+        !wrapped_lines(d, r, &lines) || !clean(d, r, &lines) ||
+        !split_headings(d, r, &lines) || !split(d, r, &lines) ||
+        !classify(d, r, &lines) || !build(d, &lines))
+        return 0;
+    /* Rows borrow items and matrix contents, never a Line record. */
+    if (d->lines.p != lines.p)
+        ds_release_owned(&d->arena, &d->lines, sizeof(Line));
+    d->lines = (Vec){0};
+    ds_release_owned(&d->arena, &lines, sizeof(Line));
+    return ds_list_continuations(d, r) && ds_list_blocks(d) &&
            recognize_titles(d, r) &&
            (!r->merge_adjacent_headings || merge_rows(d, r, MERGE_TITLES)) &&
            ds_tables(d, r) && (!r->merge_adjacent_text || merge_rows(d, r, MERGE_TEXT)) && text_runs(d, r);

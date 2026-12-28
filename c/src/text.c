@@ -192,16 +192,30 @@ Str ds_input(Arena *a, Str s) {
         snprintf(a->error, sizeof(a->error), "input too large");
         return (Str){0};
     }
-    p = ds_alloc_uninit(a, s.n * 3 + 1);
+    /* A few Windows-1252 punctuation marks can trigger conversion of
+     * an entire filing. Size the result using only its non-ASCII bytes. */
+    size_t bytes = s.n;
+    for (i = prefix; i < s.n; ) {
+        cp = (unsigned char)s.p[i++];
+        bytes += cp < 160 && cp1252[cp - 128] >= 0x800 ? 2 : 1;
+        if (i < s.n && (unsigned char)s.p[i] < 128)
+            i += ds_nonascii(s.p + i, s.n - i);
+    }
+    p = ds_alloc_uninit(a, bytes + 1);
     if (!p)
         return (Str){0};
-    /* ASCII is unchanged by either encoding. Convert everything after it,
-     * including any valid UTF-8 sequences preceding the invalid byte. */
-    if (prefix)
-        memcpy(p, s.p, prefix);
-    for (i = prefix, j = prefix; i < s.n; i++) {
-        cp = (unsigned char)s.p[i];
-        if (cp >= 128 && cp < 160)
+    /* As before, convert the whole input, even valid UTF-8 sequences
+     * preceding the invalid byte. Copy unchanged ASCII in runs. */
+    for (i = 0, j = 0; i < s.n; ) {
+        if ((unsigned char)s.p[i] < 128) {
+            size_t run = ds_nonascii(s.p + i, s.n - i);
+            memcpy(p + j, s.p + i, run);
+            i += run;
+            j += run;
+            if (i == s.n) break;
+        }
+        cp = (unsigned char)s.p[i++];
+        if (cp < 160)
             cp = cp1252[cp - 128];
         j += encode(p + j, cp);
     }

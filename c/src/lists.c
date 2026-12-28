@@ -143,11 +143,17 @@ int ds_lists(Document *d, Vec *lines) {
     Line *all = lines->p;
     size_t i, j;
     int after_table = 0;
+    /* Without list expansion, every output line replaces its own input. */
+    for (i = 0; i < lines->n && !all[i].list; i++) {}
+    if (i == lines->n) {
+        out = *lines;
+        out.n = 0;
+    }
     for (i = 0; i < lines->n; i++) {
         Line line = all[i], *dest;
         if (line.list && !(after_table && line.list->lines[0].list_kind == 2)) {
             for (j = 0; j < line.list->n; j++) {
-                dest = ds_push_uninit(&d->arena, &out, sizeof(Line));
+                dest = ds_push_owned(&d->arena, &out, sizeof(Line));
                 if (!dest)
                     return 0;
                 *dest = line.list->lines[j];
@@ -173,7 +179,7 @@ int ds_lists(Document *d, Vec *lines) {
                 line.list_indent = first->run.has_indent ? first->run.indent : 0;
             }
         }
-        dest = ds_push_uninit(&d->arena, &out, sizeof(Line));
+        dest = ds_push_owned(&d->arena, &out, sizeof(Line));
         if (!dest)
             return 0;
         *dest = line;

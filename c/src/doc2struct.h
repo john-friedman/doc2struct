@@ -226,6 +226,7 @@ extern const char *ds_cleanup_names[];
 typedef doc2struct_row Row;
 typedef struct doc2struct_document {
     Arena arena;
+    Arena table_scratch;
     Vec runs, rows, lines;
     void *flow;
     int skip_text, skip_blank;
@@ -252,9 +253,14 @@ static inline int ds_is(Str a, const char *s) { return a.p && ds_eq(a, ds_str(s)
 void *ds_alloc(Arena *, size_t);
 void *ds_alloc_uninit(Arena *, size_t);
 void ds_arena_free(Arena *);
+void ds_arena_reset(Arena *);
 size_t ds_arena_capacity(const Arena *);
 void ds_pool_clear(ArenaPool *);
 void *ds_push(Arena *, Vec *, size_t);
+/* Exclusive builders only. Push may relocate the entire buffer and returns
+ * an uninitialized slot. Never keep element pointers across pushes. */
+void *ds_push_owned(Arena *, Vec *, size_t);
+void ds_release_owned(Arena *, Vec *, size_t);
 int ds_vec_grow(Arena *, Vec *, size_t);
 /* Assign the complete element before reading it; spare capacity is uninitialized.
  * Use this consistently for a vector rather than mixing it with ds_push. */

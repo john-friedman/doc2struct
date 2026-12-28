@@ -7,14 +7,14 @@
  * consumes known layout/formatting tags; unknown tags remain source text. */
 enum { TL_TEXT, TL_TABLE, TL_END_TABLE, TL_PAGE, TL_MARKERS };
 typedef struct { size_t column; unsigned flags; } TextStyle;
+typedef struct { Vec markers, styles; } TextMarkup;
 typedef struct {
     Str text, raw;
     size_t source, indent, width;
     size_t nfields, numbers, ntabs;
     unsigned flags;
     int kind, rule, analyzed, has_digit;
-    Vec markers;
-    Vec styles;
+    const TextMarkup *markup;
 } TextLine;
 typedef struct {
     Document *document;
@@ -42,8 +42,10 @@ static int tag_is(Str name, const char *word) {
     return 1;
 }
 static int add_line(TextLayout *layout, TextLine line) {
-    TextLine *out = ds_push(&layout->document->arena, &layout->lines, sizeof(TextLine));
+    static const TextMarkup empty_markup = {0};
+    TextLine *out = ds_push_owned(&layout->document->arena, &layout->lines, sizeof(TextLine));
     if (!out) return 0;
+    if (!line.markup) line.markup = &empty_markup;
     *out = line;
     return 1;
 }
@@ -64,14 +66,22 @@ static int finish_line(TextLayout *layout, Str raw, Vec markers, Vec styles, uns
     Arena *arena = &layout->document->arena;
     TextLine line = {0};
     size_t i, k, used = 0, column = 0, right = 0, capacity = raw.n, leading = 1;
-    char *buffer;
+    size_t unchanged = 0;
+    char *buffer = NULL;
+    line.flags = flags;
+    line.raw = raw;
+    line.source = layout->source;
+    if (markers.n || styles.n) {
+        TextMarkup *markup = ds_alloc_uninit(arena, sizeof(*markup));
+        if (!markup) return 0;
+        *markup = (TextMarkup){markers, styles};
+        line.markup = markup;
+    }
     if (ds_text_span(raw.p, raw.n, 0) == raw.n) {
-        line.text = line.raw = raw;
-        line.source = layout->source;
+        line.text = raw;
         line.indent = ds_text_spaces(raw.p, raw.n);
         line.width = raw.n;
         while (line.width && raw.p[line.width - 1] == ' ') line.width--;
-        line.flags = flags; line.markers = markers; line.styles = styles;
         line.kind = markers.n && !line.width ? TL_MARKERS : TL_TEXT;
         line.rule = rule_line(raw);
         return add_line(layout, line);
@@ -82,30 +92,37 @@ static int finish_line(TextLayout *layout, Str raw, Vec markers, Vec styles, uns
         line.ntabs++;
     }
     if (capacity == SIZE_MAX) goto large;
-    buffer = ds_alloc_uninit(arena, capacity + 1);
-    if (!buffer) return 0;
+    /* Unicode changes the displayed width, but only expanded tabs or
+     * normalized whitespace need a separate byte buffer. */
     for (i = 0; i < raw.n; i += k) {
         uint32_t c = text_utf8(raw.p + i, raw.n - i, &k);
-        if (c == '\t') {
-            size_t spaces = layout->tab_size - column % layout->tab_size;
-            memset(buffer + used, ' ', spaces); used += spaces; column += spaces;
-        } else if (horizontal(c)) {
-            buffer[used++] = ' '; column++;
+        if (c == '\t' || horizontal(c)) {
+            size_t spaces = c == '\t' ? layout->tab_size - column % layout->tab_size : 1;
+            if (c != ' ') {
+                if (!buffer) {
+                    buffer = ds_alloc_uninit(arena, capacity + 1);
+                    if (!buffer) return 0;
+                }
+                memcpy(buffer + used, raw.p + unchanged, i - unchanged);
+                used += i - unchanged;
+                memset(buffer + used, ' ', spaces);
+                used += spaces;
+                unchanged = i + k;
+            }
+            column += spaces;
         } else {
-            memcpy(buffer + used, raw.p + i, k); used += k; column++;
-            right = column;
+            right = ++column;
             leading = 0;
         }
         if (leading) line.indent = column;
     }
-    buffer[used] = 0;
-    line.text = (Str){buffer, used};
-    line.raw = raw;
-    line.source = layout->source;
+    if (buffer) {
+        memcpy(buffer + used, raw.p + unchanged, raw.n - unchanged);
+        used += raw.n - unchanged;
+        buffer[used] = 0;
+        line.text = (Str){buffer, used};
+    } else line.text = raw;
     line.width = right;
-    line.flags = flags;
-    line.markers = markers;
-    line.styles = styles;
     line.kind = markers.n && !ds_strip(line.text, 1).n ? TL_MARKERS : TL_TEXT;
     line.rule = rule_line(line.text);
     return add_line(layout, line);
@@ -306,12 +323,12 @@ static Run *emit(TextLayout *layout, TextLine *line, size_t block, Str text, uns
     return run;
 }
 static int styled_line(TextLayout *layout, TextLine *line, size_t block, unsigned inferred) {
-    TextStyle *styles = line->styles.p;
+    TextStyle *styles = line->markup->styles.p;
     Str trimmed = ds_strip(line->text, 1);
     size_t i, byte = 0, column = 0, first = (size_t)(trimmed.p - line->text.p), last = first + trimmed.n;
     unsigned flags = line->flags;
-    for (i = 0; i <= line->styles.n; i++) {
-        size_t start = byte, limit = i < line->styles.n ? styles[i].column : SIZE_MAX, k;
+    for (i = 0; i <= line->markup->styles.n; i++) {
+        size_t start = byte, limit = i < line->markup->styles.n ? styles[i].column : SIZE_MAX, k;
         while (byte < line->text.n && column < limit) {
             text_utf8(line->text.p + byte, line->text.n - byte, &k); byte += k; column++;
         }
@@ -320,7 +337,7 @@ static int styled_line(TextLayout *layout, TextLine *line, size_t block, unsigne
             Str text = {line->text.p + start, (byte < last ? byte : last) - start};
             if (!emit(layout, line, block, text, flags | inferred)) return 0;
         }
-        if (i < line->styles.n) flags = styles[i].flags;
+        if (i < line->markup->styles.n) flags = styles[i].flags;
     }
     return 1;
 }
@@ -350,13 +367,13 @@ static int plain(TextLayout *layout, size_t start, size_t end, size_t *block) {
         j = i + 1; length = text.n;
         /* Recognize hard wraps before assigning casing. In particular a
          * capitalized continuation must not become a new section. */
-        while (!line->rule && !wide && !underline && !line->styles.n && !ds_list_marker(text, &marker) && j < end) {
+        while (!line->rule && !wide && !underline && !line->markup->styles.n && !ds_list_marker(text, &marker) && j < end) {
             TextLine *next = lines + j, *previous = lines + j - 1;
             Str tail = ds_strip(previous->text, 1), value = ds_strip(next->text, 1);
             unsigned next_style;
             if (next->kind != TL_TEXT || next->rule || !value.n ||
                 next->source != previous->source + 1 || ds_list_marker(value, &marker) ||
-                next->styles.n || next->flags != line->flags) break;
+                next->markup->styles.n || next->flags != line->flags) break;
             for (k = 0; k + 3 < value.n; k++)
                 if (!memcmp(value.p + k, "    ", 4)) break;
             if (k + 3 < value.n) break;
@@ -369,7 +386,7 @@ static int plain(TextLayout *layout, size_t start, size_t end, size_t *block) {
         if (j > i + 1 && (!style || length > 200)) flags = line->flags;
         for (k = i; k < j; k++) {
             Str value = ds_strip(lines[k].text, 1);
-            if (lines[k].styles.n) {
+            if (lines[k].markup->styles.n) {
                 if (!styled_line(layout, lines + k, *block, flags & ~line->flags)) return 0;
                 continue;
             }
@@ -617,7 +634,7 @@ static int columns(TextLayout *layout, size_t start, size_t end, Vec *out, int m
     for (i = start; i < end; i++) {
         TextLine *line = lines + i;
         int numeric;
-        if (line->markers.n >= 2 && line->markers.n >= hints.n) { hints = line->markers; data_start = i + 1; }
+        if (line->markup->markers.n >= 2 && line->markup->markers.n >= hints.n) { hints = line->markup->markers; data_start = i + 1; }
         if (line->kind != TL_TEXT || line->rule || !ds_strip(line->text, 1).n) continue;
         if (fields(line, &numeric) >= 2) {
             rows++; numbers += numeric;
@@ -928,8 +945,8 @@ static int emit_delimited(TextLayout *layout, size_t start, Delimited spec, size
                 last = byte;
                 while (byte < source.n && source.p[byte] == ' ') byte++;
             } else { last = byte = source.n; }
-            value = ds_copy(&d->arena, ds_strip((Str){source.p + first, last - first}, 1));
-            if (!value.p) return 0;
+            /* Both raw and expanded lines already belong to the document. */
+            value = ds_strip((Str){source.p + first, last - first}, 1);
             run = emit(layout, line, *block, value, line->flags | casing(d, value));
             if (!run) return 0;
             run->in_table = 1; run->row = i - start; run->col = col;
@@ -942,7 +959,7 @@ static int marked_segment(TextLayout *layout, size_t start, size_t end, size_t *
     TextLine *lines = layout->lines.p;
     size_t i, pending = start, numeric_rows = 0;
     int has_markers = 0, seen_markers = 0;
-    for (i = start; i < end; i++) if (lines[i].markers.n >= 2) has_markers = 1;
+    for (i = start; i < end; i++) if (lines[i].markup->markers.n >= 2) has_markers = 1;
     for (i = start; i <= end; i++) {
         int numeric = 0, boundary = i == end;
         Vec cols = {0};
@@ -982,7 +999,7 @@ static int layout_lines(TextLayout *layout) {
         size_t end;
         Vec cols = {0};
         Delimited spec = delimited(layout, i, layout->lines.n);
-        int orphan = lines[i].kind == TL_MARKERS && lines[i].markers.n >= 2;
+        int orphan = lines[i].kind == TL_MARKERS && lines[i].markup->markers.n >= 2;
         int marked = lines[i].kind == TL_TABLE || orphan;
         if (spec.end) {
             if (!plain(layout, pending, i, &block) || !emit_delimited(layout, i, spec, &block)) return 0;
@@ -1060,11 +1077,12 @@ static Document *text_document(ParserContext *parser, Str input, const Rules *ru
         d->preserve_styles = rules->preserve_styles;
         d->join_wrapped_lines = rules->join_wrapped_lines;
     }
-    input = ds_input(&d->arena, input);
-    /* One owned backing buffer lets ordinary ASCII lines be borrowed views.
-     * Instruction-only callers can still release their input immediately. */
-    if (input.p) input = ds_copy(&d->arena, input);
+    /* Windows-1252 conversion already produced a document-owned buffer.
+     * Only unchanged UTF-8 still points into the caller's storage. */
+    Str decoded = ds_input(&d->arena, input);
+    input = decoded.p == input.p ? ds_copy(&d->arena, decoded) : decoded;
     if (!input.p || !scan(&layout, input) || (rules && !ds_flow_begin(d)) || !layout_lines(&layout)) goto failed;
+    ds_release_owned(&d->arena, &layout.lines, sizeof(TextLine));
     d->no_fonts = 1;
     if (!rules || ((!layout.pending_active || ds_flow_run(d, &layout.pending)) && ds_flow_finish(d) && ds_standardize(d, rules))) return d;
 failed:
